@@ -1121,6 +1121,7 @@ export default function App() {
   const [baseCidadeData, setBaseCidadeData] = useState<BaseCidadeData[]>(MOCK_BASE_CIDADE);
   const [baseAreaData, setBaseAreaData] = useState<BaseAreaData[]>(MOCK_BASE_AREA);
   const [sharedOutageData, setSharedOutageData] = useState<OutageEvent[]>([]);
+  const [sharedOutageSgoData, setSharedOutageSgoData] = useState<OutageEvent[]>([]);
   const [sharedAt5Data, setSharedAt5Data] = useState<AT5Row[]>([]);
   const [sharedQoeData, setSharedQoeData] = useState<QoeGponRow[]>([]);
   const [importError, setImportError] = useState<string | null>(null);
@@ -1128,7 +1129,7 @@ export default function App() {
   const [importProgress, setImportProgress] = useState(0);
   const cancelImportRef = useRef(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'outage' | 'qoe-gpon' | 'at5' | 'churn' | 'log' | 'revisita30d' | 'revisita30d-gpon' | 'logbook'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'outage' | 'outage-sgo' | 'qoe-gpon' | 'at5' | 'churn' | 'log' | 'revisita30d' | 'revisita30d-gpon' | 'logbook'>('dashboard');
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('CLARO_SIDEBAR_COLLAPSED') === 'true';
@@ -1229,6 +1230,37 @@ export default function App() {
     
     return { current, previous };
   }, [baseData, filters.mes]);
+
+  // Projection factor for the current month (max day with data vs total days in month)
+  const currentMonthProj = useMemo(() => {
+    const currentMes = comparisonMonths.current;
+    if (!currentMes || baseData.length === 0) {
+      return { diasTrab: 1, diasMes: 30, factor: 1, isPartial: false, shortLabel: '' };
+    }
+    const currentMonthRows = baseData.filter(
+      d => d.mes === currentMes && d.fullDate instanceof Date && !isNaN(d.fullDate.getTime())
+    );
+    if (currentMonthRows.length === 0) {
+      return { diasTrab: 1, diasMes: 30, factor: 1, isPartial: false, shortLabel: currentMes.slice(0, 3) };
+    }
+    const dayNumbers = currentMonthRows.map(d => d.fullDate.getDate()).filter(d => d > 0);
+    const diasTrab = dayNumbers.length > 0 ? Math.max(...dayNumbers) : 1;
+    const refDate = currentMonthRows[0].fullDate;
+    const diasMes = new Date(refDate.getFullYear(), refDate.getMonth() + 1, 0).getDate();
+    const factor = diasTrab > 0 ? diasMes / diasTrab : 1;
+    return {
+      diasTrab,
+      diasMes,
+      factor,
+      isPartial: diasTrab < diasMes,
+      shortLabel: currentMes.slice(0, 3)
+    };
+  }, [baseData, comparisonMonths.current]);
+
+  const showCurrentMonthProj =
+    Boolean(comparisonMonths.current) &&
+    currentMonthProj.diasTrab > 0 &&
+    (filters.semana.includes('Todos') || filters.semana.length === 0);
 
   // Unique values for filters (Dependent Filters)
   const filterOptions = useMemo(() => {
@@ -2010,11 +2042,15 @@ export default function App() {
     });
 
     const allNodeNames = [...new Set([...Object.keys(currentCounts), ...Object.keys(prevCounts)])];
-    const allData = allNodeNames.map(name => ({
-      name,
-      current: currentCounts[name] || 0,
-      previous: prevCounts[name] || 0
-    })).sort((a, b) => b.current - a.current);
+    const allData = allNodeNames.map(name => {
+      const currentVal = currentCounts[name] || 0;
+      return {
+        name,
+        current: currentVal,
+        previous: prevCounts[name] || 0,
+        projected: Math.round(currentVal * currentMonthProj.factor)
+      };
+    }).sort((a, b) => b.current - a.current);
 
     let result = allData.slice(0, 15);
     
@@ -2027,7 +2063,7 @@ export default function App() {
     });
 
     return result.sort((a, b) => b.current - a.current);
-  }, [nodeChartData, selectedNodes, comparisonMonths]);
+  }, [nodeChartData, selectedNodes, comparisonMonths, currentMonthProj.factor]);
 
   // Top 20 Low Codes (CD_BAIXA) (Uses baixaChartData)
   const topBaixas = useMemo(() => {
@@ -2056,7 +2092,9 @@ export default function App() {
     const allData = allBaixaNames.map(name => {
       const currentVal = currentCounts[name] || 0;
       const previousVal = prevCounts[name] || 0;
-      const impact = (currentVal / currentBase) * 100;
+      const projectedVal = Math.round(currentVal * currentMonthProj.factor);
+      const impactBaseVal = showCurrentMonthProj ? projectedVal : currentVal;
+      const impact = (impactBaseVal / currentBase) * 100;
       const impactPrev = (previousVal / previousBase) * 100;
       const description = descriptions[name] || 'N/A';
       
@@ -2074,6 +2112,7 @@ export default function App() {
         description,
         current: currentVal,
         previous: previousVal,
+        projected: projectedVal,
         impact: Number(impact.toFixed(2)),
         impactPrev: Number(impactPrev.toFixed(2))
       };
@@ -2084,24 +2123,42 @@ export default function App() {
     }
 
     return allData.slice(0, 20);
-  }, [baixaChartData, selectedBaixas, comparisonMonths, metrics, prevMetrics]);
+  }, [baixaChartData, selectedBaixas, comparisonMonths, metrics, prevMetrics, currentMonthProj.factor, showCurrentMonthProj]);
 
   // Volume por Área (excludes area filter so all areas can be viewed and clicked)
   const areaData = useMemo(() => {
-    const areaMap: Record<string, number> = {};
-    const dataForArea = filterVisitList(baseData, filters, selectedNodes, selectedBaixas, { area: true });
+    const { current, previous } = comparisonMonths;
+    const currentMap: Record<string, number> = {};
+    const prevMap: Record<string, number> = {};
+    const dataForArea = filterVisitList(baseData, filters, selectedNodes, selectedBaixas, { mes: true, area: true })
+      .filter(d => d.mes === current || d.mes === previous);
     dataForArea.forEach(item => {
       if (item.area && item.area !== 'N/A') {
-        areaMap[item.area] = (areaMap[item.area] || 0) + (item.volume || 1);
+        const vol = item.volume || 1;
+        if (item.mes === current) {
+          currentMap[item.area] = (currentMap[item.area] || 0) + vol;
+        } else if (item.mes === previous) {
+          prevMap[item.area] = (prevMap[item.area] || 0) + vol;
+        }
       }
     });
-    return Object.entries(areaMap)
-      .map(([name, value]) => ({ name, value }))
-      .sort((a, b) => b.value - a.value);
-  }, [baseData, filters, selectedNodes, selectedBaixas, filterVisitList]);
+    const allAreas = [...new Set([...Object.keys(currentMap), ...Object.keys(prevMap)])];
+    return allAreas
+      .map(name => {
+        const currentVal = currentMap[name] || 0;
+        const previousVal = prevMap[name] || 0;
+        return {
+          name,
+          current: currentVal,
+          previous: previousVal,
+          projected: Math.round(currentVal * currentMonthProj.factor)
+        };
+      })
+      .sort((a, b) => b.current - a.current);
+  }, [baseData, filters, selectedNodes, selectedBaixas, filterVisitList, comparisonMonths, currentMonthProj.factor]);
 
   const totalAreaVolume = useMemo(() => {
-    return areaData.reduce((acc, curr) => acc + (curr.value || 0), 0);
+    return areaData.reduce((acc, curr) => acc + (curr.current || 0), 0);
   }, [areaData]);
 
   // Volume por Terminal (excludes terminal filter)
@@ -2124,12 +2181,16 @@ export default function App() {
     });
     
     const allTerminals = [...new Set([...Object.keys(currentMap), ...Object.keys(prevMap)])];
-    return allTerminals.map(name => ({
-      name,
-      current: currentMap[name] || 0,
-      previous: prevMap[name] || 0
-    })).sort((a, b) => b.current - a.current).slice(0, 15);
-  }, [baseData, filters, selectedNodes, selectedBaixas, comparisonMonths, filterVisitList]);
+    return allTerminals.map(name => {
+      const currentVal = currentMap[name] || 0;
+      return {
+        name,
+        current: currentVal,
+        previous: prevMap[name] || 0,
+        projected: Math.round(currentVal * currentMonthProj.factor)
+      };
+    }).sort((a, b) => b.current - a.current).slice(0, 15);
+  }, [baseData, filters, selectedNodes, selectedBaixas, comparisonMonths, filterVisitList, currentMonthProj.factor]);
 
   const totalTerminalCurrent = useMemo(() => {
     return terminalData.reduce((acc, curr) => acc + (curr.current || 0), 0);
@@ -2162,18 +2223,21 @@ export default function App() {
     return allGrupos.map(name => {
       const currentVal = currentMap[name] || 0;
       const previousVal = prevMap[name] || 0;
-      const impact = (currentVal / currentBase) * 100;
+      const projectedVal = Math.round(currentVal * currentMonthProj.factor);
+      const impactBaseVal = showCurrentMonthProj ? projectedVal : currentVal;
+      const impact = (impactBaseVal / currentBase) * 100;
       const impactPrev = (previousVal / previousBase) * 100;
       
       return {
         name,
         current: currentVal,
         previous: previousVal,
+        projected: projectedVal,
         impact: Number(impact.toFixed(2)),
         impactPrev: Number(impactPrev.toFixed(2))
       };
     }).sort((a, b) => b.current - a.current);
-  }, [baseData, filters, selectedNodes, selectedBaixas, comparisonMonths, metrics, prevMetrics, filterVisitList]);
+  }, [baseData, filters, selectedNodes, selectedBaixas, comparisonMonths, metrics, prevMetrics, filterVisitList, currentMonthProj.factor, showCurrentMonthProj]);
 
   const totalGrupoBaixaCurrent = useMemo(() => {
     return grupoBaixaData.reduce((acc, curr) => acc + (curr.current || 0), 0);
@@ -2212,74 +2276,26 @@ export default function App() {
     return allTipos.map(name => {
       const currentVal = currentMap[name] || 0;
       const previousVal = prevMap[name] || 0;
-      const impact = (currentVal / currentBase) * 100;
+      const projectedVal = Math.round(currentVal * currentMonthProj.factor);
+      const impactBaseVal = showCurrentMonthProj ? projectedVal : currentVal;
+      const impact = (impactBaseVal / currentBase) * 100;
       const impactPrev = (previousVal / previousBase) * 100;
       
       return {
         name,
         current: currentVal,
         previous: previousVal,
+        projected: projectedVal,
         impact: Number(impact.toFixed(2)),
         impactPrev: Number(impactPrev.toFixed(2)),
         total: currentVal + previousVal
       };
     }).sort((a, b) => b.current - a.current);
-  }, [baseData, filters, selectedNodes, selectedBaixas, comparisonMonths, metrics, prevMetrics, finalFilteredData, filterVisitList]);
+  }, [baseData, filters, selectedNodes, selectedBaixas, comparisonMonths, metrics, prevMetrics, finalFilteredData, filterVisitList, currentMonthProj.factor, showCurrentMonthProj]);
 
   const totalTipoOsCurrent = useMemo(() => {
     return tipoOsData.reduce((acc, curr) => acc + (curr.current || 0), 0);
   }, [tipoOsData]);
-
-  // Volume de Visitas por Janela (DS_PERIODO_AGENDA - excludes periodoAgenda filter for cross-filtering)
-  const janelaData = useMemo(() => {
-    const { current, previous } = comparisonMonths;
-    const currentMap: Record<string, number> = {};
-    const prevMap: Record<string, number> = {};
-    
-    const currentBase = metrics.details.base || 1;
-    const previousBase = prevMetrics?.details.base || 1;
-    
-    const data = filterVisitList(baseData, filters, selectedNodes, selectedBaixas, { mes: true, periodoAgenda: true })
-      .filter(d => d.mes === current || d.mes === previous);
-    
-    data.forEach(item => {
-      const janela = (item.periodoAgenda || 'NÃO INFORMADO').trim() || 'NÃO INFORMADO';
-      if (item.mes === current) {
-        currentMap[janela] = (currentMap[janela] || 0) + (item.volume || 1);
-      } else if (item.mes === previous) {
-        prevMap[janela] = (prevMap[janela] || 0) + (item.volume || 1);
-      }
-    });
-    
-    // Fallback if data has no month match but finalFilteredData has data
-    if (Object.keys(currentMap).length === 0 && finalFilteredData.length > 0) {
-      finalFilteredData.forEach(item => {
-        const janela = (item.periodoAgenda || 'NÃO INFORMADO').trim() || 'NÃO INFORMADO';
-        currentMap[janela] = (currentMap[janela] || 0) + (item.volume || 1);
-      });
-    }
-
-    const allJanelas = [...new Set([...Object.keys(currentMap), ...Object.keys(prevMap)])];
-    return allJanelas.map(name => {
-      const currentVal = currentMap[name] || 0;
-      const previousVal = prevMap[name] || 0;
-      const impact = (currentVal / currentBase) * 100;
-      const impactPrev = (previousVal / previousBase) * 100;
-      
-      return {
-        name,
-        current: currentVal,
-        previous: previousVal,
-        impact: Number(impact.toFixed(2)),
-        impactPrev: Number(impactPrev.toFixed(2)),
-        total: currentVal + previousVal
-      };
-    }).sort((a, b) => b.current - a.current);
-  }, [baseData, filters, selectedNodes, selectedBaixas, comparisonMonths, metrics, prevMetrics, finalFilteredData, filterVisitList]);
-
-  const totalJanelaCurrent = useMemo(() => {
-    return janelaData.reduce((acc, curr) => acc + (curr.current || 0), 0);
-  }, [janelaData]);
 
   // Base Data Aggregations for Charts
   const baseMetrics = useMemo(() => {
@@ -3425,6 +3441,22 @@ export default function App() {
                   {!isSidebarCollapsed && <span>OUTAGE</span>}
                 </button>
 
+                {/* OUTAGE SGO */}
+                <button
+                  onClick={() => setActiveTab('outage-sgo')}
+                  title="OUTAGE SGO"
+                  className={cn(
+                    "flex items-center gap-2.5 px-2.5 py-2 rounded-xl font-black uppercase italic text-[11px] tracking-wide transition-all active:scale-95 whitespace-nowrap w-full text-left cursor-pointer",
+                    isSidebarCollapsed ? "md:justify-center md:px-0" : "",
+                    activeTab === 'outage-sgo'
+                      ? "bg-[#EE1D23] text-white shadow-md shadow-red-500/25"
+                      : "bg-transparent text-slate-600 hover:text-slate-900 hover:bg-slate-100/80"
+                  )}
+                >
+                  <Activity className={cn("w-4 h-4 shrink-0", activeTab === 'outage-sgo' ? "text-white" : "text-[#EE1D23]")} />
+                  {!isSidebarCollapsed && <span>OUTAGE SGO</span>}
+                </button>
+
                 {/* QOE GPON */}
                 <button
                   onClick={() => setActiveTab('qoe-gpon')}
@@ -4465,7 +4497,9 @@ export default function App() {
                   </div>
                   <div>
                     <h3 className="text-lg font-black text-[#333333] uppercase italic tracking-tighter">Volume por Tipo de OS</h3>
-                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Distribuição e comparativo por tipo</p>
+                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+                      Distribuição e comparativo por tipo{showCurrentMonthProj ? ` • Projeção ${currentMonthProj.shortLabel} (${currentMonthProj.diasTrab}/${currentMonthProj.diasMes}d)` : ''}
+                    </p>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-4">
@@ -4547,7 +4581,7 @@ export default function App() {
                   <BarChart 
                     data={tipoOsData} 
                     layout="vertical" 
-                    margin={{ left: 20, right: 140, top: 10, bottom: 10 }}
+                    margin={{ left: 20, right: 220, top: 10, bottom: 10 }}
                     barGap={4}
                     barCategoryGap={16}
                     onClick={(data) => {
@@ -4596,11 +4630,12 @@ export default function App() {
                         dataKey="previous" 
                         position="right" 
                         content={(props: any) => {
-                          const { x, y, width, height, value, payload } = props;
+                          const { x, y, width, height, value, index, payload } = props;
                           if (value === undefined || value === null) return null;
-                          const data = payload && payload.payload ? payload.payload : payload;
+                          const data = (typeof index === 'number' ? tipoOsData[index] : undefined) || (payload && payload.payload ? payload.payload : payload);
                           const impactValue = (data && data.impactPrev !== undefined) ? formatPercent(data.impactPrev) : undefined;
                           const yCenter = y + (height ? height / 2 : 7);
+                          const numVal = Number(value);
                           return (
                             <g>
                               <text 
@@ -4612,7 +4647,7 @@ export default function App() {
                                 fontWeight={900} 
                                 textAnchor="start"
                               >
-                                {typeof value === 'number' ? value.toLocaleString('pt-BR') : value}
+                                {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
                                 {impactValue !== undefined && (
                                   <tspan dx={6} fill="#94a3b8" fontSize={9} fontWeight={800}>
                                     ({impactValue})
@@ -4629,10 +4664,17 @@ export default function App() {
                         dataKey="current" 
                         position="right" 
                         content={(props: any) => {
-                          const { x, y, width, height, value, payload } = props;
+                          const { x, y, width, height, value, index, payload } = props;
                           if (value === undefined || value === null) return null;
-                          const data = payload && payload.payload ? payload.payload : payload;
+                          const data = (typeof index === 'number' ? tipoOsData[index] : undefined) || (payload && payload.payload ? payload.payload : payload);
                           const impactValue = (data && data.impact !== undefined) ? formatPercent(data.impact) : undefined;
+                          const numVal = Number(value);
+                          const rawProj = data && data.projected !== undefined
+                            ? data.projected
+                            : Math.round((numVal / currentMonthProj.diasTrab) * currentMonthProj.diasMes);
+                          const projValue = (showCurrentMonthProj && !isNaN(numVal) && numVal > 0 && isFinite(rawProj))
+                            ? Number(rawProj).toLocaleString('pt-BR')
+                            : undefined;
                           const yCenter = y + (height ? height / 2 : 7);
                           return (
                             <g>
@@ -4645,218 +4687,14 @@ export default function App() {
                                 fontWeight={900} 
                                 textAnchor="start"
                               >
-                                {typeof value === 'number' ? value.toLocaleString('pt-BR') : value}
-                                {impactValue !== undefined && (
-                                  <tspan dx={6} fill="#64748b" fontSize={9} fontWeight={800}>
-                                    ({impactValue})
+                                {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
+                                {projValue !== undefined && (
+                                  <tspan dx={5} fill="#991B1B" fontSize={9} fontWeight={800}>
+                                    (Proj: {projValue})
                                   </tspan>
                                 )}
-                              </text>
-                            </g>
-                          );
-                        }}
-                      />
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
-              )}
-            </div>
-          </div>
-
-          {/* Volume de Visita por Janela (DS_PERIODO_AGENDA) */}
-          <div className="lg:col-span-2 bg-white p-8 rounded-3xl shadow-md border border-slate-100 flex flex-col justify-between">
-            <div>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-6 gap-4">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 bg-red-50 rounded-xl flex items-center justify-center">
-                    <Clock className="w-5 h-5 text-[#EE1D23]" />
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-black text-[#333333] uppercase italic tracking-tighter">Volume de Visitas por Janela</h3>
-                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Distribuição por período de agendamento (DS_PERIODO_AGENDA)</p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-4">
-                  {comparisonMonths.previous && (
-                    <div className="flex items-center gap-2">
-                      <div className="w-2.5 h-2.5 rounded-full bg-[#cbd5e1]" />
-                      <span className="text-[9px] font-bold text-slate-500 uppercase">{comparisonMonths.previous}</span>
-                    </div>
-                  )}
-                  <div className="flex items-center gap-2">
-                    <div className="w-2.5 h-2.5 rounded-full bg-[#EE1D23]" />
-                    <span className="text-[9px] font-bold text-slate-500 uppercase">{comparisonMonths.current || 'Atual'}</span>
-                  </div>
-                  {filters.periodoAgenda && filters.periodoAgenda.length > 0 && !filters.periodoAgenda.includes('Todos') && (
-                    <button
-                      onClick={() => setFilters(f => ({ ...f, periodoAgenda: ['Todos'] }))}
-                      className="text-[10px] font-black text-red-600 hover:text-red-700 bg-red-50 hover:bg-red-100 px-3 py-1.5 rounded-xl transition-colors flex items-center gap-1.5"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      Limpar Filtro ({filters.periodoAgenda.join(', ')})
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Quick interactive pills */}
-              {janelaData.length > 0 && (
-                <div className="flex flex-wrap gap-2 mb-6">
-                  {janelaData.map(item => {
-                    const isSelected = filters.periodoAgenda?.includes(item.name);
-                    return (
-                      <button
-                        key={item.name}
-                        onClick={() => {
-                          setFilters(prev => ({
-                            ...prev,
-                            periodoAgenda: prev.periodoAgenda?.includes(item.name) && prev.periodoAgenda.length === 1
-                              ? ['Todos']
-                              : [item.name]
-                          }));
-                        }}
-                        className={cn(
-                          "px-3 py-1.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 border cursor-pointer",
-                          isSelected
-                            ? "bg-[#EE1D23] text-white border-[#EE1D23] shadow-sm"
-                            : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
-                        )}
-                      >
-                        <span>{item.name}</span>
-                        <span className={cn(
-                          "px-1.5 py-0.5 rounded-md text-[10px] font-bold",
-                          isSelected ? "bg-white/20 text-white" : "bg-white text-slate-500 border border-slate-200"
-                        )}>
-                          {item.current.toLocaleString('pt-BR')}
-                        </span>
-                        {item.impact > 0 && (
-                          <span className={cn(
-                            "text-[9px] font-bold",
-                            isSelected ? "text-white/80" : "text-slate-400"
-                          )}>
-                            ({formatPercent(item.impact)})
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div className="w-full" style={{ height: `${Math.max(260, janelaData.length * 48)}px` }}>
-              {janelaData.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center text-slate-400 gap-2">
-                  <Clock className="w-8 h-8 opacity-40" />
-                  <p className="text-xs font-bold uppercase tracking-wider">Nenhum dado de janela encontrado para os filtros selecionados</p>
-                </div>
-              ) : (
-                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-                  <BarChart 
-                    data={janelaData} 
-                    layout="vertical" 
-                    margin={{ left: 20, right: 140, top: 10, bottom: 10 }}
-                    barGap={4}
-                    barCategoryGap={16}
-                    onClick={(data) => {
-                      if (data && data.activeLabel) {
-                        const janela = String(data.activeLabel);
-                        setFilters(prev => ({
-                          ...prev,
-                          periodoAgenda: prev.periodoAgenda?.includes(janela) && prev.periodoAgenda.length === 1 
-                            ? ['Todos'] 
-                            : [janela]
-                        }));
-                      }
-                    }}
-                    className="cursor-pointer"
-                  >
-                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f1f5f9" />
-                    <XAxis type="number" hide />
-                    <YAxis 
-                      dataKey="name" 
-                      type="category" 
-                      axisLine={false} 
-                      tickLine={false} 
-                      tick={{ fill: '#333333', fontSize: 11, fontWeight: 800 }} 
-                      width={180}
-                    />
-                    <Tooltip 
-                      cursor={{ fill: '#f8fafc' }}
-                      content={(props: any) => (
-                        <ComparisonMetricTooltip 
-                          {...props}
-                          category="Janela de Agendamento"
-                          icon={<Clock className="w-4 h-4" />}
-                          currentLabel={comparisonMonths.current || 'Atual'}
-                          previousLabel={comparisonMonths.previous || 'Anterior'}
-                          unit="visitas"
-                          currentTotal={totalJanelaCurrent}
-                          showShareOfTotal={true}
-                          showImpactOnBase={true}
-                          reverseTrend={true}
-                          isSelected={(d) => filters.periodoAgenda?.includes(d.name) && !filters.periodoAgenda.includes('Todos')}
-                          clickHint="Clique na barra para filtrar por janela"
-                        />
-                      )}
-                    />
-                    <Bar dataKey="previous" name={comparisonMonths.previous || 'Anterior'} fill="#cbd5e1" radius={[0, 8, 8, 0]} barSize={14}>
-                      <LabelList 
-                        dataKey="previous" 
-                        position="right" 
-                        content={(props: any) => {
-                          const { x, y, width, height, value, payload } = props;
-                          if (value === undefined || value === null) return null;
-                          const data = payload && payload.payload ? payload.payload : payload;
-                          const impactValue = (data && data.impactPrev !== undefined) ? formatPercent(data.impactPrev) : undefined;
-                          const yCenter = y + (height ? height / 2 : 7);
-                          return (
-                            <g>
-                              <text 
-                                x={x + width + 8} 
-                                y={yCenter} 
-                                dominantBaseline="central"
-                                fill="#94a3b8" 
-                                fontSize={10} 
-                                fontWeight={900} 
-                                textAnchor="start"
-                              >
-                                {typeof value === 'number' ? value.toLocaleString('pt-BR') : value}
                                 {impactValue !== undefined && (
-                                  <tspan dx={6} fill="#94a3b8" fontSize={9} fontWeight={800}>
-                                    ({impactValue})
-                                  </tspan>
-                                )}
-                              </text>
-                            </g>
-                          );
-                        }}
-                      />
-                    </Bar>
-                    <Bar dataKey="current" name={comparisonMonths.current || 'Atual'} fill="#EE1D23" radius={[0, 8, 8, 0]} barSize={14} minPointSize={2}>
-                      <LabelList 
-                        dataKey="current" 
-                        position="right" 
-                        content={(props: any) => {
-                          const { x, y, width, height, value, payload } = props;
-                          if (value === undefined || value === null) return null;
-                          const data = payload && payload.payload ? payload.payload : payload;
-                          const impactValue = (data && data.impact !== undefined) ? formatPercent(data.impact) : undefined;
-                          const yCenter = y + (height ? height / 2 : 7);
-                          return (
-                            <g>
-                              <text 
-                                x={x + width + 8} 
-                                y={yCenter} 
-                                dominantBaseline="central"
-                                fill="#EE1D23" 
-                                fontSize={10} 
-                                fontWeight={900} 
-                                textAnchor="start"
-                              >
-                                {typeof value === 'number' ? value.toLocaleString('pt-BR') : value}
-                                {impactValue !== undefined && (
-                                  <tspan dx={6} fill="#64748b" fontSize={9} fontWeight={800}>
+                                  <tspan dx={5} fill="#64748b" fontSize={9} fontWeight={800}>
                                     ({impactValue})
                                   </tspan>
                                 )}
@@ -4873,7 +4711,7 @@ export default function App() {
           </div>
 
           {/* AT1 by Tech Chart */}
-          <div className="lg:col-span-2 bg-white p-8 rounded-3xl shadow-md border border-slate-100">
+          <div className="lg:col-span-4 bg-white p-8 rounded-3xl shadow-md border border-slate-100">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-10 gap-4">
               <div>
                 <h3 className="text-lg font-black text-[#333333] uppercase italic tracking-tight">AT1 por Tecnologia</h3>
@@ -4963,15 +4801,31 @@ export default function App() {
           </div>
 
           {/* Volume por Área Chart */}
-          <div className="lg:col-span-2 bg-white p-8 rounded-3xl shadow-md border border-slate-100">
-            <div className="flex items-center justify-between mb-8">
+          <div className="lg:col-span-4 bg-white p-8 rounded-3xl shadow-md border border-slate-100">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 bg-red-50 rounded-xl flex items-center justify-center">
                   <MapPin className="w-5 h-5 text-[#EE1D23]" />
                 </div>
                 <div>
                   <h3 className="text-lg font-black text-[#333333] uppercase italic tracking-tighter">Volume por Área</h3>
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Distribuição por região • Clique para filtrar</p>
+                  <div className="flex flex-wrap gap-3 mt-1">
+                    {comparisonMonths.previous && (
+                      <div className="flex items-center gap-1">
+                        <div className="w-2 h-2 rounded-full bg-[#cbd5e1]" />
+                        <span className="text-[8px] font-bold text-slate-500 uppercase">{comparisonMonths.previous}</span>
+                      </div>
+                    )}
+                    <div className="flex items-center gap-1">
+                      <div className="w-2 h-2 rounded-full bg-[#EE1D23]" />
+                      <span className="text-[8px] font-bold text-slate-500 uppercase">{comparisonMonths.current}</span>
+                    </div>
+                    {showCurrentMonthProj && (
+                      <span className="text-[8px] font-bold text-[#991B1B] uppercase">
+                        • Proj. {currentMonthProj.shortLabel} ({currentMonthProj.diasTrab}/{currentMonthProj.diasMes}d)
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
               {!filters.area.includes('Todos') && filters.area.length > 0 && (
@@ -4984,55 +4838,146 @@ export default function App() {
                 </button>
               )}
             </div>
-            <div className="h-[400px] w-full min-h-[400px]">
-              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-                <BarChart 
-                  data={areaData} 
-                  layout="vertical" 
-                  margin={{ left: 40, right: 40 }}
-                  onClick={(data) => {
-                    if (data && data.activeLabel) {
-                      handleAreaClick(String(data.activeLabel));
-                    }
-                  }}
-                  className="cursor-pointer"
-                >
-                  <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f1f5f9" />
-                  <XAxis type="number" axisLine={false} tickLine={false} tick={{ fill: '#64748b', fontSize: 10, fontWeight: 600 }} />
-                  <YAxis 
-                    dataKey="name" 
-                    type="category"
-                    axisLine={false} 
-                    tickLine={false} 
-                    tick={{ fill: '#333333', fontSize: 10, fontWeight: 800 }} 
-                    width={120}
-                  />
-                  <Tooltip 
-                    cursor={{ fill: '#f8fafc' }}
-                    content={(props: any) => (
-                      <SingleMetricTooltip 
-                        {...props}
-                        category="Área Operacional"
-                        icon={<MapPin className="w-4 h-4" />}
-                        valueLabel="Volume de Atendimentos"
-                        unit="visitas"
-                        total={totalAreaVolume}
-                        isSelected={(d) => filters.area.includes(d.name) && !filters.area.includes('Todos')}
-                        clickHint="Clique na barra para filtrar por área"
+            <div className="w-full overflow-x-auto">
+              <div className="h-[640px] w-full min-h-[640px] min-w-[780px]">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                  <BarChart 
+                    data={areaData} 
+                    margin={{ top: 155, right: 20, left: 10, bottom: 20 }}
+                    barGap={3}
+                    barCategoryGap="20%"
+                    onClick={(data) => {
+                      if (data && data.activeLabel) {
+                        handleAreaClick(String(data.activeLabel));
+                      }
+                    }}
+                    className="cursor-pointer"
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                    <XAxis 
+                      dataKey="name" 
+                      type="category"
+                      axisLine={{ stroke: '#e2e8f0' }} 
+                      tickLine={false} 
+                      interval={0}
+                      height={145}
+                      tick={(props: any) => {
+                        const { x, y, payload } = props;
+                        return (
+                          <g transform={`translate(${x},${y + 8})`}>
+                            <text
+                              transform="rotate(-90)"
+                              textAnchor="end"
+                              dominantBaseline="central"
+                              fill="#333333"
+                              fontSize={12}
+                              fontWeight={800}
+                            >
+                              {payload?.value}
+                            </text>
+                          </g>
+                        );
+                      }}
+                    />
+                    <YAxis type="number" hide domain={[0, 'dataMax']} />
+                    <Tooltip 
+                      cursor={{ fill: '#f8fafc' }}
+                      content={(props: any) => (
+                        <ComparisonMetricTooltip 
+                          {...props}
+                          category="Área Operacional"
+                          icon={<MapPin className="w-4 h-4" />}
+                          currentLabel={comparisonMonths.current || 'Atual'}
+                          previousLabel={comparisonMonths.previous || 'Anterior'}
+                          unit="visitas"
+                          currentTotal={totalAreaVolume}
+                          showShareOfTotal={true}
+                          showImpactOnBase={false}
+                          reverseTrend={true}
+                          isSelected={(d) => filters.area.includes(d.name) && !filters.area.includes('Todos')}
+                          clickHint="Clique na barra para filtrar por área"
+                        />
+                      )}
+                    />
+                    <Bar dataKey="previous" name={comparisonMonths.previous || 'Anterior'} fill="#cbd5e1" radius={[6, 6, 0, 0]} maxBarSize={20}>
+                      <LabelList 
+                        dataKey="previous" 
+                        position="top"
+                        content={(props: any) => {
+                          const { x, y, width, value } = props;
+                          if (value === undefined || value === null || Number(value) <= 0) return null;
+                          const numVal = Number(value);
+                          const labelX = x + (width ? width / 2 : 9);
+                          const labelY = y - 6;
+                          return (
+                            <g>
+                              <text
+                                x={labelX}
+                                y={labelY}
+                                transform={`rotate(-90, ${labelX}, ${labelY})`}
+                                dominantBaseline="central"
+                                fill="#94a3b8"
+                                fontSize={12}
+                                fontWeight={900}
+                                textAnchor="start"
+                              >
+                                {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
+                              </text>
+                            </g>
+                          );
+                        }}
                       />
-                    )}
-                  />
-                  <Bar dataKey="value" radius={[0, 8, 8, 0]} barSize={20}>
-                    {areaData.map((entry, index) => (
-                      <Cell 
-                        key={`cell-area-${index}`} 
-                        fill={filters.area.includes(entry.name) ? '#991B1B' : '#EE1D23'} 
+                    </Bar>
+                    <Bar dataKey="current" name={comparisonMonths.current || 'Atual'} radius={[6, 6, 0, 0]} maxBarSize={20}>
+                      {areaData.map((entry, index) => (
+                        <Cell 
+                          key={`cell-area-${index}`} 
+                          fill={filters.area.includes(entry.name) ? '#991B1B' : '#EE1D23'} 
+                        />
+                      ))}
+                      <LabelList 
+                        dataKey="current" 
+                        position="top" 
+                        content={(props: any) => {
+                          const { x, y, width, value, index, payload } = props;
+                          if (value === undefined || value === null || Number(value) <= 0) return null;
+                          const data = (typeof index === 'number' ? areaData[index] : undefined) || (payload && payload.payload ? payload.payload : payload);
+                          const numVal = Number(value);
+                          const rawProj = data && data.projected !== undefined
+                            ? data.projected
+                            : Math.round((numVal / currentMonthProj.diasTrab) * currentMonthProj.diasMes);
+                          const projValue = (showCurrentMonthProj && !isNaN(numVal) && numVal > 0 && isFinite(rawProj))
+                            ? Number(rawProj).toLocaleString('pt-BR')
+                            : undefined;
+                          const labelX = x + (width ? width / 2 : 9);
+                          const labelY = y - 6;
+                          return (
+                            <g>
+                              <text
+                                x={labelX}
+                                y={labelY}
+                                transform={`rotate(-90, ${labelX}, ${labelY})`}
+                                dominantBaseline="central"
+                                fill="#EE1D23"
+                                fontSize={12}
+                                fontWeight={900}
+                                textAnchor="start"
+                              >
+                                {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
+                                {projValue !== undefined && (
+                                  <tspan dx={6} fill="#991B1B" fontSize={11} fontWeight={800}>
+                                    (Proj: {projValue})
+                                  </tspan>
+                                )}
+                              </text>
+                            </g>
+                          );
+                        }}
                       />
-                    ))}
-                    <LabelList dataKey="value" position="right" style={{ fill: '#EE1D23', fontSize: 11, fontWeight: 900 }} />
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
             </div>
           </div>
 
@@ -5045,7 +4990,9 @@ export default function App() {
                 </div>
                 <div>
                   <h3 className="text-lg font-black text-[#333333] uppercase italic tracking-tighter">Volume por Terminal</h3>
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Top 15 Terminais por Volume • Clique para filtrar</p>
+                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+                    Top 15 Terminais por Volume • Clique para filtrar{showCurrentMonthProj ? ` • Projeção ${currentMonthProj.shortLabel} (${currentMonthProj.diasTrab}/${currentMonthProj.diasMes}d)` : ''}
+                  </p>
                 </div>
               </div>
               <div className="flex items-center gap-4">
@@ -5073,7 +5020,7 @@ export default function App() {
                 <BarChart 
                   data={terminalData} 
                   layout="vertical" 
-                  margin={{ left: 250, right: 60, top: 10, bottom: 10 }}
+                  margin={{ left: 250, right: 160, top: 10, bottom: 10 }}
                   onClick={(data) => {
                     if (data && data.activeLabel) {
                       handleTerminalClick(String(data.activeLabel));
@@ -5121,7 +5068,43 @@ export default function App() {
                         fill={filters.terminal && filters.terminal.includes(entry.name) ? '#991B1B' : '#EE1D23'} 
                       />
                     ))}
-                    <LabelList dataKey="current" position="right" style={{ fill: '#EE1D23', fontSize: 10, fontWeight: 900 }} offset={10} />
+                    <LabelList 
+                      dataKey="current" 
+                      position="right" 
+                      content={(props: any) => {
+                        const { x, y, width, height, value, index, payload } = props;
+                        if (value === undefined || value === null) return null;
+                        const data = (typeof index === 'number' ? terminalData[index] : undefined) || (payload && payload.payload ? payload.payload : payload);
+                        const numVal = Number(value);
+                        const rawProj = data && data.projected !== undefined
+                          ? data.projected
+                          : Math.round((numVal / currentMonthProj.diasTrab) * currentMonthProj.diasMes);
+                        const projValue = (showCurrentMonthProj && !isNaN(numVal) && numVal > 0 && isFinite(rawProj))
+                          ? Number(rawProj).toLocaleString('pt-BR')
+                          : undefined;
+                        const yCenter = y + (height ? height / 2 : 7.5);
+                        return (
+                          <g>
+                            <text
+                              x={x + width + 10}
+                              y={yCenter}
+                              dominantBaseline="central"
+                              fill="#EE1D23"
+                              fontSize={10}
+                              fontWeight={900}
+                              textAnchor="start"
+                            >
+                              {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
+                              {projValue !== undefined && (
+                                <tspan dx={5} fill="#991B1B" fontSize={9} fontWeight={800}>
+                                  (Proj: {projValue})
+                                </tspan>
+                              )}
+                            </text>
+                          </g>
+                        );
+                      }}
+                    />
                   </Bar>
                 </BarChart>
               </ResponsiveContainer>
@@ -5137,7 +5120,9 @@ export default function App() {
                 </div>
                 <div>
                   <h3 className="text-lg font-black text-[#333333] uppercase italic tracking-tighter">Volume por Grupo de Baixa</h3>
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Distribuição por categoria • Clique para filtrar</p>
+                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+                    Distribuição por categoria • Clique para filtrar{showCurrentMonthProj ? ` • Projeção ${currentMonthProj.shortLabel} (${currentMonthProj.diasTrab}/${currentMonthProj.diasMes}d)` : ''}
+                  </p>
                 </div>
               </div>
               <div className="flex items-center gap-4">
@@ -5165,7 +5150,7 @@ export default function App() {
                 <BarChart 
                   data={grupoBaixaData} 
                   layout="vertical" 
-                  margin={{ left: 20, right: 130, top: 10, bottom: 10 }} 
+                  margin={{ left: 20, right: 220, top: 10, bottom: 10 }} 
                   barGap={4} 
                   barCategoryGap={12}
                   onClick={(data) => {
@@ -5209,12 +5194,13 @@ export default function App() {
                       dataKey="previous" 
                       position="right" 
                       content={(props: any) => {
-                        const { x, y, width, height, value, payload } = props;
+                        const { x, y, width, height, value, index, payload } = props;
                         if (value === undefined || value === null) return null;
                         
-                        const data = payload && payload.payload ? payload.payload : payload;
+                        const data = (typeof index === 'number' ? grupoBaixaData[index] : undefined) || (payload && payload.payload ? payload.payload : payload);
                         const impactValue = (data && data.impactPrev !== undefined) ? formatPercent(data.impactPrev) : undefined;
                         const yCenter = y + (height ? height / 2 : 6);
+                        const numVal = Number(value);
                         
                         return (
                           <g>
@@ -5227,7 +5213,7 @@ export default function App() {
                               fontWeight={900} 
                               textAnchor="start"
                             >
-                              {typeof value === 'number' ? value.toLocaleString('pt-BR') : value}
+                              {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
                               {impactValue !== undefined && (
                                 <tspan dx={6} fill="#94a3b8" fontSize={9} fontWeight={800}>
                                   ({impactValue})
@@ -5250,11 +5236,18 @@ export default function App() {
                       dataKey="current" 
                       position="right" 
                       content={(props: any) => {
-                        const { x, y, width, height, value, payload } = props;
+                        const { x, y, width, height, value, index, payload } = props;
                         if (value === undefined || value === null) return null;
                         
-                        const data = payload && payload.payload ? payload.payload : payload;
+                        const data = (typeof index === 'number' ? grupoBaixaData[index] : undefined) || (payload && payload.payload ? payload.payload : payload);
                         const impactValue = (data && data.impact !== undefined) ? formatPercent(data.impact) : undefined;
+                        const numVal = Number(value);
+                        const rawProj = data && data.projected !== undefined
+                          ? data.projected
+                          : Math.round((numVal / currentMonthProj.diasTrab) * currentMonthProj.diasMes);
+                        const projValue = (showCurrentMonthProj && !isNaN(numVal) && numVal > 0 && isFinite(rawProj))
+                          ? Number(rawProj).toLocaleString('pt-BR')
+                          : undefined;
                         const yCenter = y + (height ? height / 2 : 6);
                         
                         return (
@@ -5268,9 +5261,14 @@ export default function App() {
                               fontWeight={900} 
                               textAnchor="start"
                             >
-                              {typeof value === 'number' ? value.toLocaleString('pt-BR') : value}
+                              {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
+                              {projValue !== undefined && (
+                                <tspan dx={5} fill="#991B1B" fontSize={9} fontWeight={800}>
+                                  (Proj: {projValue})
+                                </tspan>
+                              )}
                               {impactValue !== undefined && (
-                                <tspan dx={6} fill="#64748b" fontSize={9} fontWeight={800}>
+                                <tspan dx={5} fill="#64748b" fontSize={9} fontWeight={800}>
                                   ({impactValue})
                                 </tspan>
                               )}
@@ -5287,7 +5285,7 @@ export default function App() {
         </div>
 
         {/* Top 15 Nodes & Top 20 Low Codes */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 mb-12">
+        <div className="grid grid-cols-1 gap-8 mb-12">
           {/* Top 15 Nodes */}
           <div className="bg-white p-8 rounded-3xl shadow-md border border-slate-100">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
@@ -5306,6 +5304,11 @@ export default function App() {
                       <div className="w-2 h-2 rounded-full bg-[#EE1D23]" />
                       <span className="text-[8px] font-bold text-slate-500 uppercase">{comparisonMonths.current}</span>
                     </div>
+                    {showCurrentMonthProj && (
+                      <span className="text-[8px] font-bold text-[#991B1B] uppercase">
+                        • Proj. {currentMonthProj.shortLabel} ({currentMonthProj.diasTrab}/{currentMonthProj.diasMes}d)
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -5320,72 +5323,150 @@ export default function App() {
               </div>
             </div>
             
-            <div className="h-[550px] w-full min-h-[550px]">
-              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-                <BarChart 
-                  data={topNodes} 
-                  layout="vertical"
-                  margin={{ top: 5, right: 50, left: 40, bottom: 5 }}
-                  onClick={(data) => {
-                    if (data && data.activeLabel) {
-                      handleNodeClick(String(data.activeLabel));
-                    }
-                  }}
-                  className="cursor-pointer"
-                >
-                  <CartesianGrid strokeDasharray="3 3" horizontal={true} vertical={false} stroke="#f1f5f9" />
-                  <XAxis type="number" hide />
-                  <YAxis 
-                    dataKey="name" 
-                    type="category" 
-                    axisLine={false} 
-                    tickLine={false} 
-                    tick={{ fill: '#333333', fontSize: 10, fontWeight: 800 }}
-                    width={80}
-                  />
-                  <Tooltip 
-                    cursor={{ fill: '#f8fafc' }}
-                    content={(props: any) => (
-                      <ComparisonMetricTooltip 
-                        {...props}
-                        category="Node de Rede"
-                        icon={<Cpu className="w-4 h-4" />}
-                        currentLabel={comparisonMonths.current || 'Atual'}
-                        previousLabel={comparisonMonths.previous || 'Anterior'}
-                        unit="visitas"
-                        showShareOfTotal={false}
-                        showImpactOnBase={false}
-                        reverseTrend={true}
-                        isSelected={(d) => selectedNodes.includes(d.name)}
-                        clickHint="Clique na barra para filtrar por este node"
-                      />
-                    )}
-                  />
-                  <Bar dataKey="previous" name={comparisonMonths.previous || 'Anterior'} fill="#cbd5e1" radius={[0, 8, 8, 0]} barSize={12}>
-                    <LabelList dataKey="previous" position="right" style={{ fill: '#94a3b8', fontSize: 10, fontWeight: 900 }} offset={10} />
-                  </Bar>
-                  <Bar 
-                    dataKey="current" 
-                    name={comparisonMonths.current || 'Atual'}
-                    radius={[0, 8, 8, 0]} 
-                    barSize={12}
+            <div className="w-full overflow-x-auto">
+              <div className="h-[600px] w-full min-h-[600px] min-w-[760px]">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                  <BarChart 
+                    data={topNodes} 
+                    margin={{ top: 145, right: 20, left: 10, bottom: 20 }}
+                    barGap={4}
+                    barCategoryGap="22%"
+                    onClick={(data) => {
+                      if (data && data.activeLabel) {
+                        handleNodeClick(String(data.activeLabel));
+                      }
+                    }}
+                    className="cursor-pointer"
                   >
-                    {topNodes.map((entry, index) => (
-                      <Cell 
-                        key={`cell-node-${index}`} 
-                        fill={selectedNodes.includes(entry.name) ? '#991B1B' : '#EE1D23'} 
-                      />
-                    ))}
-                    <LabelList 
-                      dataKey="current" 
-                      position="right" 
-                      fill="#EE1D23" 
-                      style={{ fontSize: 10, fontWeight: 900 }}
-                      offset={10}
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                    <XAxis 
+                      dataKey="name" 
+                      type="category" 
+                      axisLine={{ stroke: '#e2e8f0' }} 
+                      tickLine={false} 
+                      interval={0}
+                      height={105}
+                      tick={(props: any) => {
+                        const { x, y, payload } = props;
+                        return (
+                          <g transform={`translate(${x},${y + 8})`}>
+                            <text
+                              transform="rotate(-90)"
+                              textAnchor="end"
+                              dominantBaseline="central"
+                              fill="#333333"
+                              fontSize={12}
+                              fontWeight={800}
+                            >
+                              {payload?.value}
+                            </text>
+                          </g>
+                        );
+                      }}
                     />
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
+                    <YAxis type="number" hide domain={[0, 'dataMax']} />
+                    <Tooltip 
+                      cursor={{ fill: '#f8fafc' }}
+                      content={(props: any) => (
+                        <ComparisonMetricTooltip 
+                          {...props}
+                          category="Node de Rede"
+                          icon={<Cpu className="w-4 h-4" />}
+                          currentLabel={comparisonMonths.current || 'Atual'}
+                          previousLabel={comparisonMonths.previous || 'Anterior'}
+                          unit="visitas"
+                          showShareOfTotal={false}
+                          showImpactOnBase={false}
+                          reverseTrend={true}
+                          isSelected={(d) => selectedNodes.includes(d.name)}
+                          clickHint="Clique na barra para filtrar por este node"
+                        />
+                      )}
+                    />
+                    <Bar dataKey="previous" name={comparisonMonths.previous || 'Anterior'} fill="#cbd5e1" radius={[6, 6, 0, 0]} maxBarSize={22}>
+                      <LabelList 
+                        dataKey="previous" 
+                        position="top"
+                        content={(props: any) => {
+                          const { x, y, width, value } = props;
+                          if (value === undefined || value === null || Number(value) <= 0) return null;
+                          const numVal = Number(value);
+                          const labelX = x + (width ? width / 2 : 9);
+                          const labelY = y - 6;
+                          return (
+                            <g>
+                              <text
+                                x={labelX}
+                                y={labelY}
+                                transform={`rotate(-90, ${labelX}, ${labelY})`}
+                                dominantBaseline="central"
+                                fill="#94a3b8"
+                                fontSize={12}
+                                fontWeight={900}
+                                textAnchor="start"
+                              >
+                                {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
+                              </text>
+                            </g>
+                          );
+                        }}
+                      />
+                    </Bar>
+                    <Bar 
+                      dataKey="current" 
+                      name={comparisonMonths.current || 'Atual'}
+                      radius={[6, 6, 0, 0]} 
+                      maxBarSize={22}
+                    >
+                      {topNodes.map((entry, index) => (
+                        <Cell 
+                          key={`cell-node-${index}`} 
+                          fill={selectedNodes.includes(entry.name) ? '#991B1B' : '#EE1D23'} 
+                        />
+                      ))}
+                      <LabelList 
+                        dataKey="current" 
+                        position="top" 
+                        content={(props: any) => {
+                          const { x, y, width, value, index, payload } = props;
+                          if (value === undefined || value === null || Number(value) <= 0) return null;
+                          const data = (typeof index === 'number' ? topNodes[index] : undefined) || (payload && payload.payload ? payload.payload : payload);
+                          const numVal = Number(value);
+                          const rawProj = data && data.projected !== undefined
+                            ? data.projected
+                            : Math.round((numVal / currentMonthProj.diasTrab) * currentMonthProj.diasMes);
+                          const projValue = (showCurrentMonthProj && !isNaN(numVal) && numVal > 0 && isFinite(rawProj))
+                            ? Number(rawProj).toLocaleString('pt-BR')
+                            : undefined;
+                          const labelX = x + (width ? width / 2 : 9);
+                          const labelY = y - 6;
+                          return (
+                            <g>
+                              <text
+                                x={labelX}
+                                y={labelY}
+                                transform={`rotate(-90, ${labelX}, ${labelY})`}
+                                dominantBaseline="central"
+                                fill="#EE1D23"
+                                fontSize={12}
+                                fontWeight={900}
+                                textAnchor="start"
+                              >
+                                {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
+                                {projValue !== undefined && (
+                                  <tspan dx={6} fill="#991B1B" fontSize={11} fontWeight={800}>
+                                    (Proj: {projValue})
+                                  </tspan>
+                                )}
+                              </text>
+                            </g>
+                          );
+                        }}
+                      />
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
             </div>
           </div>
 
@@ -5423,6 +5504,11 @@ export default function App() {
                       <div className="w-2 h-2 rounded-full bg-[#EE1D23]" />
                       <span className="text-[8px] font-bold text-slate-500 uppercase">{comparisonMonths.current}</span>
                     </div>
+                    {showCurrentMonthProj && (
+                      <span className="text-[8px] font-bold text-[#991B1B] uppercase">
+                        • Proj. {currentMonthProj.shortLabel} ({currentMonthProj.diasTrab}/{currentMonthProj.diasMes}d)
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -5437,136 +5523,170 @@ export default function App() {
               </div>
             </div>
             
-            <div className="h-[550px] w-full min-h-[550px]">
-              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-                <BarChart 
-                  data={topBaixas} 
-                  layout="vertical"
-                  margin={{ top: 5, right: 140, left: 10, bottom: 5 }}
-                  onClick={(data: any) => {
-                    if (data && data.activePayload && data.activePayload.length) {
-                      const item = data.activePayload[0].payload;
-                      if (item && item.name) {
-                        handleBaixaClick(String(item.name));
+            <div className="w-full overflow-x-auto">
+              <div className="h-[760px] w-full min-h-[760px] min-w-[960px]">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                  <BarChart 
+                    data={topBaixas} 
+                    margin={{ top: 195, right: 20, left: 10, bottom: 20 }}
+                    barGap={3}
+                    barCategoryGap="20%"
+                    onClick={(data: any) => {
+                      if (data && data.activePayload && data.activePayload.length) {
+                        const item = data.activePayload[0].payload;
+                        if (item && item.name) {
+                          handleBaixaClick(String(item.name));
+                        }
+                      } else if (data && data.activeLabel) {
+                        const match = topBaixas.find(b => b.displayName === data.activeLabel || b.name === data.activeLabel);
+                        if (match) handleBaixaClick(match.name);
                       }
-                    } else if (data && data.activeLabel) {
-                      const match = topBaixas.find(b => b.displayName === data.activeLabel || b.name === data.activeLabel);
-                      if (match) handleBaixaClick(match.name);
-                    }
-                  }}
-                  className="cursor-pointer"
-                >
-                  <CartesianGrid strokeDasharray="3 3" horizontal={true} vertical={false} stroke="#f1f5f9" />
-                  <XAxis type="number" hide />
-                  <YAxis 
-                    dataKey="displayName" 
-                    type="category" 
-                    axisLine={false} 
-                    tickLine={false} 
-                    tick={{ fill: '#333333', fontSize: 11, fontWeight: 800 }}
-                    width={250}
-                  />
-                  <Tooltip 
-                    cursor={{ fill: '#f8fafc' }}
-                    content={(props: any) => (
-                      <ComparisonMetricTooltip 
-                        {...props}
-                        category="Código de Baixa"
-                        icon={<Signal className="w-4 h-4" />}
-                        currentLabel={comparisonMonths.current || 'Atual'}
-                        previousLabel={comparisonMonths.previous || 'Anterior'}
-                        unit="visitas"
-                        showImpactOnBase={true}
-                        reverseTrend={true}
-                        description={(d) => d.description && d.description !== 'N/A' ? d.description : null}
-                        isSelected={(d) => selectedBaixas.includes(d.name)}
-                        clickHint="Clique na barra para filtrar por este código"
-                      />
-                    )}
-                  />
-                  <Bar dataKey="previous" name={comparisonMonths.previous || 'Anterior'} fill="#cbd5e1" radius={[0, 8, 8, 0]} barSize={12}>
-                    <LabelList 
-                      dataKey="previous" 
-                      position="right" 
-                      content={(props: any) => {
-                        const { x, y, width, height, value, payload } = props;
-                        if (!value) return null;
-                        const yCenter = y + (height ? height / 2 : 6);
-                        
-                        const data = payload && payload.payload ? payload.payload : payload;
-                        if (!data) return (
-                          <g>
-                            <text x={x + width + 8} y={yCenter} dominantBaseline="central" fill="#94a3b8" fontSize={10} fontWeight={900} textAnchor="start">
-                              {typeof value === 'number' ? value.toLocaleString('pt-BR') : value}
-                            </text>
-                          </g>
-                        );
-
-                        const impactValue = data.impactPrev !== undefined ? formatPercent(data.impactPrev) : undefined;
-                        
-                        return (
-                          <g>
-                            <text x={x + width + 8} y={yCenter} dominantBaseline="central" fill="#94a3b8" fontSize={10} fontWeight={900} textAnchor="start">
-                              {typeof value === 'number' ? value.toLocaleString('pt-BR') : value}
-                              {impactValue !== undefined && (
-                                <tspan dx={6} fill="#94a3b8" fontSize={9} fontWeight={800}>
-                                  ({impactValue})
-                                </tspan>
-                              )}
-                            </text>
-                          </g>
-                        );
-                      }}
-                    />
-                  </Bar>
-                  <Bar 
-                    dataKey="current" 
-                    name={comparisonMonths.current || 'Atual'}
-                    radius={[0, 8, 8, 0]} 
-                    barSize={12}
+                    }}
+                    className="cursor-pointer"
                   >
-                    {topBaixas.map((entry, index) => (
-                      <Cell 
-                        key={`cell-baixa-${index}`} 
-                        fill={selectedBaixas.includes(entry.name) ? '#991B1B' : '#EE1D23'} 
-                      />
-                    ))}
-                    <LabelList 
-                      dataKey="current" 
-                      position="right" 
-                      content={(props: any) => {
-                        const { x, y, width, height, value, payload } = props;
-                        if (!value) return null;
-                        const yCenter = y + (height ? height / 2 : 6);
-                        
-                        const data = payload && payload.payload ? payload.payload : payload;
-                        if (!data) return (
-                          <g>
-                            <text x={x + width + 8} y={yCenter} dominantBaseline="central" fill="#EE1D23" fontSize={10} fontWeight={900} textAnchor="start">
-                              {typeof value === 'number' ? value.toLocaleString('pt-BR') : value}
-                            </text>
-                          </g>
-                        );
-
-                        const impactValue = data.impact !== undefined ? formatPercent(data.impact) : undefined;
-                        
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                    <XAxis 
+                      dataKey="displayName" 
+                      type="category" 
+                      axisLine={{ stroke: '#e2e8f0' }} 
+                      tickLine={false} 
+                      interval={0}
+                      height={255}
+                      tick={(props: any) => {
+                        const { x, y, payload } = props;
+                        const label = String(payload?.value || '');
                         return (
-                          <g>
-                            <text x={x + width + 8} y={yCenter} dominantBaseline="central" fill="#EE1D23" fontSize={10} fontWeight={900} textAnchor="start">
-                              {typeof value === 'number' ? value.toLocaleString('pt-BR') : value}
-                              {impactValue !== undefined && (
-                                <tspan dx={6} fill="#64748b" fontSize={9} fontWeight={800}>
-                                  ({impactValue})
-                                </tspan>
-                              )}
+                          <g transform={`translate(${x},${y + 8})`}>
+                            <text
+                              transform="rotate(-90)"
+                              textAnchor="end"
+                              dominantBaseline="central"
+                              fill="#333333"
+                              fontSize={12}
+                              fontWeight={800}
+                            >
+                              {label}
                             </text>
                           </g>
                         );
                       }}
                     />
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
+                    <YAxis type="number" hide domain={[0, 'dataMax']} />
+                    <Tooltip 
+                      cursor={{ fill: '#f8fafc' }}
+                      content={(props: any) => (
+                        <ComparisonMetricTooltip 
+                          {...props}
+                          category="Código de Baixa"
+                          icon={<Signal className="w-4 h-4" />}
+                          currentLabel={comparisonMonths.current || 'Atual'}
+                          previousLabel={comparisonMonths.previous || 'Anterior'}
+                          unit="visitas"
+                          showImpactOnBase={true}
+                          reverseTrend={true}
+                          description={(d) => d.description && d.description !== 'N/A' ? d.description : null}
+                          isSelected={(d) => selectedBaixas.includes(d.name)}
+                          clickHint="Clique na barra para filtrar por este código"
+                        />
+                      )}
+                    />
+                    <Bar dataKey="previous" name={comparisonMonths.previous || 'Anterior'} fill="#cbd5e1" radius={[6, 6, 0, 0]} maxBarSize={18}>
+                      <LabelList 
+                        dataKey="previous" 
+                        position="top" 
+                        content={(props: any) => {
+                          const { x, y, width, value, index, payload } = props;
+                          if (!value) return null;
+                          const numVal = Number(value);
+                          const data = (typeof index === 'number' ? topBaixas[index] : undefined) || (payload && payload.payload ? payload.payload : payload);
+                          const impactValue = data && data.impactPrev !== undefined ? formatPercent(data.impactPrev) : undefined;
+                          const labelX = x + (width ? width / 2 : 7.5);
+                          const labelY = y - 6;
+                          return (
+                            <g>
+                              <text
+                                x={labelX}
+                                y={labelY}
+                                transform={`rotate(-90, ${labelX}, ${labelY})`}
+                                dominantBaseline="central"
+                                fill="#94a3b8"
+                                fontSize={12}
+                                fontWeight={900}
+                                textAnchor="start"
+                              >
+                                {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
+                                {impactValue !== undefined && (
+                                  <tspan dx={5} fill="#94a3b8" fontSize={11} fontWeight={800}>
+                                    ({impactValue})
+                                  </tspan>
+                                )}
+                              </text>
+                            </g>
+                          );
+                        }}
+                      />
+                    </Bar>
+                    <Bar 
+                      dataKey="current" 
+                      name={comparisonMonths.current || 'Atual'}
+                      radius={[6, 6, 0, 0]} 
+                      maxBarSize={18}
+                    >
+                      {topBaixas.map((entry, index) => (
+                        <Cell 
+                          key={`cell-baixa-${index}`} 
+                          fill={selectedBaixas.includes(entry.name) ? '#991B1B' : '#EE1D23'} 
+                        />
+                      ))}
+                      <LabelList 
+                        dataKey="current" 
+                        position="top" 
+                        content={(props: any) => {
+                          const { x, y, width, value, index, payload } = props;
+                          if (!value) return null;
+                          const numVal = Number(value);
+                          const data = (typeof index === 'number' ? topBaixas[index] : undefined) || (payload && payload.payload ? payload.payload : payload);
+                          const impactValue = data && data.impact !== undefined ? formatPercent(data.impact) : undefined;
+                          const rawProj = data && data.projected !== undefined
+                            ? data.projected
+                            : Math.round((numVal / currentMonthProj.diasTrab) * currentMonthProj.diasMes);
+                          const projValue = (showCurrentMonthProj && !isNaN(numVal) && numVal > 0 && isFinite(rawProj))
+                            ? Number(rawProj).toLocaleString('pt-BR')
+                            : undefined;
+                          const labelX = x + (width ? width / 2 : 7.5);
+                          const labelY = y - 6;
+                          return (
+                            <g>
+                              <text
+                                x={labelX}
+                                y={labelY}
+                                transform={`rotate(-90, ${labelX}, ${labelY})`}
+                                dominantBaseline="central"
+                                fill="#EE1D23"
+                                fontSize={12}
+                                fontWeight={900}
+                                textAnchor="start"
+                              >
+                                {!isNaN(numVal) ? numVal.toLocaleString('pt-BR') : value}
+                                {projValue !== undefined && (
+                                  <tspan dx={5} fill="#991B1B" fontSize={11} fontWeight={800}>
+                                    (Proj: {projValue})
+                                  </tspan>
+                                )}
+                                {impactValue !== undefined && (
+                                  <tspan dx={5} fill="#64748b" fontSize={11} fontWeight={800}>
+                                    ({impactValue})
+                                  </tspan>
+                                )}
+                              </text>
+                            </g>
+                          );
+                        }}
+                      />
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
             </div>
           </div>
         </div>
@@ -5979,6 +6099,17 @@ export default function App() {
             />
           </div>
 
+          <div className={activeTab === 'outage-sgo' ? 'block' : 'hidden'}>
+            <OutageDashboard 
+              isSgo={true}
+              at1DailyVolume={dailyVolume}
+              at1ComparisonMonths={comparisonMonths}
+              at1Data={baseData}
+              data={sharedOutageSgoData}
+              onDataChange={setSharedOutageSgoData}
+            />
+          </div>
+
           <div className={activeTab === 'qoe-gpon' ? 'block' : 'hidden'}>
             <QoeGponDashboard 
               initialData={sharedQoeData} 
@@ -6062,6 +6193,9 @@ export default function App() {
               window.dispatchEvent(new CustomEvent('app_qoe_sync_file', { detail: { fileName, buffer } }));
             } else if (fnLower.includes('outage')) {
               window.dispatchEvent(new CustomEvent('app_outage_sync_file', { detail: { fileName, buffer } }));
+              if (fnLower.includes('sgo')) {
+                window.dispatchEvent(new CustomEvent('app_outage_sgo_sync_file', { detail: { fileName, buffer } }));
+              }
             } else if (fnLower.includes('at5')) {
               window.dispatchEvent(new CustomEvent('app_at5_sync_file', { detail: { fileName, buffer } }));
             }

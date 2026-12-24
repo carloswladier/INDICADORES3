@@ -3414,7 +3414,7 @@ export default function Revisita30DDashboard({ isGpon = false }: Revisita30DDash
                     <LabelList 
                       dataKey="nota" 
                       position="top" 
-                      formatter={(val: number) => `${val.toFixed(1)}%`}
+                      formatter={(val: number) => formatPercent(val)}
                       style={{ fill: '#0F172A', fontSize: 11, fontWeight: 900 }} 
                     />
                     {chartEvolucaoMensal.map((entry, index) => {
@@ -3520,7 +3520,7 @@ export default function Revisita30DDashboard({ isGpon = false }: Revisita30DDash
                     <LabelList 
                       dataKey="nota" 
                       position="top" 
-                      formatter={(val: number) => `${val.toFixed(1)}%`}
+                      formatter={(val: number) => formatPercent(val)}
                       style={{ fill: '#EE1D23', fontSize: 10, fontWeight: 900 }} 
                     />
                   </Line>
@@ -3576,7 +3576,7 @@ export default function Revisita30DDashboard({ isGpon = false }: Revisita30DDash
                     <LabelList 
                       dataKey="nota" 
                       position="top" 
-                      formatter={(val: number) => `${val.toFixed(1)}%`} 
+                      formatter={(val: number) => formatPercent(val)} 
                       style={{ fill: '#1E293B', fontSize: 11, fontWeight: 900 }} 
                     />
                   </Line>

@@ -60,7 +60,7 @@ import {
 } from 'recharts';
 import { MultiFilterSelect } from './MultiFilterSelect';
 import { cn, formatPercent, formatDecimal } from '../lib/utils';
-import { getGithubOutageUrl, normalizeGithubRawUrl, fetchGithubFileArrayBuffer } from '../lib/githubSync';
+import { getGithubOutageUrl, getGithubOutageSgoUrl, normalizeGithubRawUrl, fetchGithubFileArrayBuffer } from '../lib/githubSync';
 import { VisitData } from '../data';
 
 export type OutageStatus = 
@@ -79,7 +79,8 @@ export interface OutageEvent {
   mes: string;
   semana: string;
   cidade: string;
-  catProd2: string; // Column 'Cat. Prod. 2' (DATA CENTER, ESTACAO, HEADEND, LINK, OUTROS, REDE COAXIAL, REDE OPTICA)
+  catProd2: string; // Column 'Cat. Prod. 2' (including detailed 'Cat. Prod. 2 > Cat. Prod. 3' when present)
+  catProd3?: string; // Column 'Cat. Prod. 3'
   tipo: string;     // Column 'Tipo' (EMERGENCIAL, INFORMATIVO, CORRETIVO, etc.)
   tipoOutage: string; 
   topologia: string; // Column 'Topologia' (Node real from Excel)
@@ -205,6 +206,89 @@ const normalizeCatProd2 = (raw: string): string => {
   if (knownCities.some(c => s.includes(c))) return 'REDE COAXIAL';
   
   return 'OUTROS';
+};
+
+// Strip leading 'RESIDENCIAL > ' segment (case/accent insensitive) and normalize spacing around '>'
+const stripResidencialPrefix = (raw: string): string => {
+  const cleaned = String(raw || '')
+    .toUpperCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const parts = cleaned
+    .split('>')
+    .map(p => p.trim())
+    .filter(Boolean);
+  while (parts.length > 1 && parts[0] === 'RESIDENCIAL') {
+    parts.shift();
+  }
+  return parts.join(' > ');
+};
+
+// Format detailed analytical category (e.g. 'REDE COAXIAL > NODE', 'LINK > VIRTUA CONSOLIDADO', 'OUTROS > N/A')
+const formatCatProd2Label = (rawCat2: string, rawCat3?: string): string => {
+  const cleanText = (v?: string) =>
+    String(v || '')
+      .toUpperCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const c2 = stripResidencialPrefix(rawCat2);
+  const c3 = cleanText(rawCat3);
+
+  // If Cat. Prod. 2 already carries the combined 'A > B' format from the spreadsheet
+  if (c2.includes('>')) {
+    const parts = c2.split('>').map(p => cleanText(p)).filter(Boolean);
+    if (parts.length >= 2) {
+      if (rawCat3 !== undefined && parts.length === 1) {
+        const sub = (!c3 || c3 === '-' || c3 === '(VAZIO)' || c3 === 'VAZIO' || c3 === 'NULL') ? 'N/A' : c3;
+        return `${parts[0]} > ${sub}`;
+      }
+      return parts.join(' > ');
+    }
+    return parts[0] || 'OUTROS';
+  }
+
+  // If the spreadsheet provides a separate Cat. Prod. 3 column, combine as 'CAT2 > CAT3'
+  if (rawCat3 !== undefined) {
+    const base = (!c2 || c2 === 'RESIDENCIAL') ? 'OUTROS' : c2;
+    const sub = (!c3 || c3 === '-' || c3 === '(VAZIO)' || c3 === 'VAZIO' || c3 === 'NULL') ? 'N/A' : c3;
+    return `${base} > ${sub}`;
+  }
+
+  return normalizeCatProd2(c2);
+};
+
+// Preferred ordering for detailed Cat. Prod. 2 > Cat. Prod. 3 labels
+const CAT_PROD_2_DETAILED_ORDER = [
+  'DATA CENTER > CMTS',
+  'DATA CENTER > OLT',
+  'ESTACAO > INFRAESTRUTURA',
+  'HEADEND > N/A',
+  'LINK > VIRTUA',
+  'LINK > VIRTUA CONSOLIDADO',
+  'OUTROS > N/A',
+  'REDE COAXIAL > MDU',
+  'REDE COAXIAL > NODE',
+  'REDE OPTICA > GPON',
+  'REDE OPTICA > MDU',
+  'REDE OPTICA > NODE'
+];
+
+const compareCatProd2 = (a: string, b: string): number => {
+  const idxDefA = CAT_PROD_2_DEFAULT.indexOf(a);
+  const idxDefB = CAT_PROD_2_DEFAULT.indexOf(b);
+  if (idxDefA !== -1 && idxDefB !== -1) return idxDefA - idxDefB;
+  const idxDetA = CAT_PROD_2_DETAILED_ORDER.indexOf(a);
+  const idxDetB = CAT_PROD_2_DETAILED_ORDER.indexOf(b);
+  if (idxDetA !== -1 && idxDetB !== -1) return idxDetA - idxDetB;
+  if (idxDetA !== -1) return -1;
+  if (idxDetB !== -1) return 1;
+  return a.localeCompare(b, 'pt-BR');
 };
 
 // Real topology nodes distribution per city matching official OUTAGE_SGO.xlsx (all 3,153 topologies)
@@ -443,6 +527,7 @@ export const RenderSplitDateTime: React.FC<{ formatted?: string | null; rawDate?
 };
 
 export interface OutageDashboardProps {
+  isSgo?: boolean;
   at1DailyVolume?: Array<{ name: string; value: number | null; previousValue: number }>;
   at1ComparisonMonths?: { current: string; previous: string };
   at1Data?: VisitData[];
@@ -451,12 +536,18 @@ export interface OutageDashboardProps {
 }
 
 export default function OutageDashboard({
+  isSgo = false,
   at1DailyVolume = [],
   at1ComparisonMonths = { current: 'Atual', previous: 'Anterior' },
   at1Data = [],
   data: externalData,
   onDataChange
 }: OutageDashboardProps = {}) {
+  const windowDataKey = isSgo ? '__APP_OUTAGE_SGO_DATA' : '__APP_OUTAGE_DATA';
+  const updateEventName = isSgo ? 'app_outage_sgo_updated' : 'app_outage_updated';
+  const syncEventName = isSgo ? 'app_outage_sgo_sync_file' : 'app_outage_sync_file';
+  const targetGithubUrl = isSgo ? getGithubOutageSgoUrl() : getGithubOutageUrl();
+
   const [internalData, setInternalData] = useState<OutageEvent[]>(() => {
     if (externalData !== undefined) return externalData;
     return [];
@@ -469,8 +560,8 @@ export default function OutageDashboard({
         const next = newData(prev);
         onDataChange?.(next);
         try {
-          (window as any).__APP_OUTAGE_DATA = next;
-          window.dispatchEvent(new CustomEvent('app_outage_updated', { detail: next }));
+          (window as any)[windowDataKey] = next;
+          window.dispatchEvent(new CustomEvent(updateEventName, { detail: next }));
         } catch (e) {}
         return next;
       });
@@ -478,8 +569,8 @@ export default function OutageDashboard({
       setInternalData(newData);
       onDataChange?.(newData);
       try {
-        (window as any).__APP_OUTAGE_DATA = newData;
-        window.dispatchEvent(new CustomEvent('app_outage_updated', { detail: newData }));
+        (window as any)[windowDataKey] = newData;
+        window.dispatchEvent(new CustomEvent(updateEventName, { detail: newData }));
       } catch (e) {}
     }
   };
@@ -490,7 +581,7 @@ export default function OutageDashboard({
     if (externalData !== undefined) {
       setInternalData(externalData);
       try {
-        (window as any).__APP_OUTAGE_DATA = externalData;
+        (window as any)[windowDataKey] = externalData;
       } catch (e) {}
 
       if (externalData.length > 0 && !hasInitializedMonthRef.current) {
@@ -502,7 +593,7 @@ export default function OutageDashboard({
         }));
       }
     }
-  }, [externalData]);
+  }, [externalData, windowDataKey]);
 
   const [isImporting, setIsImporting] = useState(false);
   const [importProgress, setImportProgress] = useState(0);
@@ -649,7 +740,7 @@ export default function OutageDashboard({
       return a.localeCompare(b, 'pt-BR');
     })];
 
-    const catProd2List: string[] = ['Todos', ...Array.from(new Set<string>(targetData.map(d => String(d.catProd2 || '')).filter(Boolean))).sort((a: string, b: string) => a.localeCompare(b, 'pt-BR'))];
+    const catProd2List: string[] = ['Todos', ...Array.from(new Set<string>(targetData.map(d => stripResidencialPrefix(String(d.catProd2 || ''))).filter(Boolean))).sort(compareCatProd2)];
     const tipos: string[] = ['Todos', ...Array.from(new Set<string>(targetData.map(d => String(d.tipo || d.tipoOutage || '')).filter(Boolean))).sort((a: string, b: string) => a.localeCompare(b, 'pt-BR'))];
     // Explicit standard status list: CANCELADO, DESIGNADO, EM PROGRESSO, FECHADO, NOVO, PENDENTE, RESOLVIDO
     const standardStatuses: string[] = ['CANCELADO', 'DESIGNADO', 'EM PROGRESSO', 'FECHADO', 'NOVO', 'PENDENTE', 'RESOLVIDO'];
@@ -721,12 +812,12 @@ export default function OutageDashboard({
         if (!matchTop) return false;
       }
 
-      // Cat. Prod. 2
+      // Cat. Prod. 2 (exact match after stripping any leading 'RESIDENCIAL > ' segment)
       if (!isAllOrEmpty(filters.catProd2)) {
-        const itemCat = norm(item.catProd2);
+        const itemCat = norm(stripResidencialPrefix(item.catProd2));
         const matchCat = filters.catProd2.some(c => {
-          const nc = norm(c);
-          return nc === itemCat || itemCat.includes(nc) || nc.includes(itemCat);
+          const nc = norm(stripResidencialPrefix(c));
+          return nc === itemCat || (!nc.includes('>') && itemCat.startsWith(`${nc} >`));
         });
         if (!matchCat) return false;
       }
@@ -826,88 +917,119 @@ export default function OutageDashboard({
     };
   }, [filteredData]);
 
-  // Active Category Columns for both matrix tables
+  // Active Category Columns for matrix tables (strips 'RESIDENCIAL > ' and avoids duplicate empty macro columns when detailed categories are loaded)
   const activeColumns = useMemo(() => {
+    const dataCats = Array.from(new Set(filteredData.map(d => stripResidencialPrefix(d.catProd2)).filter(Boolean)));
+    const allDataCats = dataCats.length > 0 ? dataCats : Array.from(new Set(data.map(d => stripResidencialPrefix(d.catProd2)).filter(Boolean)));
+    const hasDetailed = allDataCats.some(c => c.includes('>'));
+    if (hasDetailed) {
+      return [...allDataCats].sort(compareCatProd2);
+    }
     return Array.from(
-      new Set([...CAT_PROD_2_DEFAULT, ...filteredData.map(d => d.catProd2).filter(Boolean)])
-    ).sort((a, b) => {
-      const idxA = CAT_PROD_2_DEFAULT.indexOf(a);
-      const idxB = CAT_PROD_2_DEFAULT.indexOf(b);
-      if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-      if (idxA !== -1) return -1;
-      if (idxB !== -1) return 1;
-      return a.localeCompare(b, 'pt-BR');
-    });
-  }, [filteredData]);
+      new Set([...CAT_PROD_2_DEFAULT, ...dataCats])
+    ).sort(compareCatProd2);
+  }, [filteredData, data]);
 
-  // QUADRO 1: Cidades x Cat. Prod. 2 (Exatamente conforme Print 3)
+  // QUADRO 1: Cat. Prod. 2 (Linhas) x Cidades (Colunas) — ordenado do maior para o menor volume
   const cityMatrixData = useMemo(() => {
-    const rowsMap: Record<string, { cidade: string; counts: Record<string, number>; total: number }> = {};
+    const citySet = new Set(filteredData.map(item => (item.cidade || 'OUTRAS').trim().toUpperCase()));
+    const cityColumnsRaw = Array.from(citySet);
+
+    const rowsMap: Record<string, { categoria: string; counts: Record<string, number>; total: number }> = {};
+    activeColumns.forEach(cat => {
+      rowsMap[cat] = { categoria: cat, counts: {}, total: 0 };
+      cityColumnsRaw.forEach(c => { rowsMap[cat].counts[c] = 0; });
+    });
+
     const colTotals: Record<string, number> = {};
-    activeColumns.forEach(col => { colTotals[col] = 0; });
+    cityColumnsRaw.forEach(c => { colTotals[c] = 0; });
     let grandTotal = 0;
 
     filteredData.forEach(item => {
-      const cidade = item.cidade || 'OUTRAS';
-      const col = item.catProd2 || 'OUTROS';
+      const cidade = (item.cidade || 'OUTRAS').trim().toUpperCase();
+      const categoria = stripResidencialPrefix(item.catProd2) || 'OUTROS';
 
-      if (!rowsMap[cidade]) {
-        rowsMap[cidade] = { cidade, counts: {}, total: 0 };
-        activeColumns.forEach(c => { rowsMap[cidade].counts[c] = 0; });
+      if (!rowsMap[categoria]) {
+        rowsMap[categoria] = { categoria, counts: {}, total: 0 };
+        cityColumnsRaw.forEach(c => { rowsMap[categoria].counts[c] = 0; });
       }
 
-      rowsMap[cidade].counts[col] = (rowsMap[cidade].counts[col] || 0) + 1;
-      rowsMap[cidade].total += 1;
-      colTotals[col] = (colTotals[col] || 0) + 1;
+      rowsMap[categoria].counts[cidade] = (rowsMap[categoria].counts[cidade] || 0) + 1;
+      rowsMap[categoria].total += 1;
+      colTotals[cidade] = (colTotals[cidade] || 0) + 1;
       grandTotal += 1;
     });
 
-    let rows = Object.values(rowsMap).sort((a, b) => a.cidade.localeCompare(b.cidade, 'pt-BR'));
+    const cityColumns = cityColumnsRaw.sort((a, b) => {
+      const diff = (colTotals[b] || 0) - (colTotals[a] || 0);
+      return diff !== 0 ? diff : a.localeCompare(b, 'pt-BR');
+    });
+
+    let rows = Object.values(rowsMap).sort((a, b) => {
+      const diff = b.total - a.total;
+      return diff !== 0 ? diff : compareCatProd2(a.categoria, b.categoria);
+    });
 
     if (cityMatrixSearch.trim()) {
-      const term = cityMatrixSearch.toLowerCase();
-      rows = rows.filter(r => r.cidade.toLowerCase().includes(term));
+      const term = cityMatrixSearch.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      rows = rows.filter(r => r.categoria.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').includes(term));
     }
 
     return {
-      columns: activeColumns,
+      columns: cityColumns,
       rows,
       colTotals,
       grandTotal
     };
   }, [filteredData, activeColumns, cityMatrixSearch]);
 
-  // QUADRO 2: Tipo de Evento x Cat. Prod. 2 (Conforme Print 2)
+  // QUADRO 2: Cat. Prod. 2 (Linhas) x Tipo de Evento (Colunas) — ordenado do maior para o menor volume
   const typeMatrixData = useMemo(() => {
-    const rowsMap: Record<string, { tipo: string; counts: Record<string, number>; total: number }> = {};
+    const tipoSet = new Set(filteredData.map(item => (item.tipo || item.tipoOutage || 'NÃO ESPECIFICADO').trim().toUpperCase()));
+    const tipoColumnsRaw = Array.from(tipoSet);
+
+    const rowsMap: Record<string, { categoria: string; counts: Record<string, number>; total: number }> = {};
+    activeColumns.forEach(cat => {
+      rowsMap[cat] = { categoria: cat, counts: {}, total: 0 };
+      tipoColumnsRaw.forEach(t => { rowsMap[cat].counts[t] = 0; });
+    });
+
     const colTotals: Record<string, number> = {};
-    activeColumns.forEach(col => { colTotals[col] = 0; });
+    tipoColumnsRaw.forEach(t => { colTotals[t] = 0; });
     let grandTotal = 0;
 
     filteredData.forEach(item => {
-      const tipo = item.tipo || item.tipoOutage || 'NÃO ESPECIFICADO';
-      const col = item.catProd2 || 'OUTROS';
+      const tipo = (item.tipo || item.tipoOutage || 'NÃO ESPECIFICADO').trim().toUpperCase();
+      const categoria = stripResidencialPrefix(item.catProd2) || 'OUTROS';
 
-      if (!rowsMap[tipo]) {
-        rowsMap[tipo] = { tipo, counts: {}, total: 0 };
-        activeColumns.forEach(c => { rowsMap[tipo].counts[c] = 0; });
+      if (!rowsMap[categoria]) {
+        rowsMap[categoria] = { categoria, counts: {}, total: 0 };
+        tipoColumnsRaw.forEach(t => { rowsMap[categoria].counts[t] = 0; });
       }
 
-      rowsMap[tipo].counts[col] = (rowsMap[tipo].counts[col] || 0) + 1;
-      rowsMap[tipo].total += 1;
-      colTotals[col] = (colTotals[col] || 0) + 1;
+      rowsMap[categoria].counts[tipo] = (rowsMap[categoria].counts[tipo] || 0) + 1;
+      rowsMap[categoria].total += 1;
+      colTotals[tipo] = (colTotals[tipo] || 0) + 1;
       grandTotal += 1;
     });
 
-    let rows = Object.values(rowsMap).sort((a, b) => b.total - a.total);
+    const tipoColumns = tipoColumnsRaw.sort((a, b) => {
+      const diff = (colTotals[b] || 0) - (colTotals[a] || 0);
+      return diff !== 0 ? diff : a.localeCompare(b, 'pt-BR');
+    });
+
+    let rows = Object.values(rowsMap).sort((a, b) => {
+      const diff = b.total - a.total;
+      return diff !== 0 ? diff : compareCatProd2(a.categoria, b.categoria);
+    });
 
     if (typeMatrixSearch.trim()) {
-      const term = typeMatrixSearch.toLowerCase();
-      rows = rows.filter(r => r.tipo.toLowerCase().includes(term));
+      const term = typeMatrixSearch.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      rows = rows.filter(r => r.categoria.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').includes(term));
     }
 
     return {
-      columns: activeColumns,
+      columns: tipoColumns,
       rows,
       colTotals,
       grandTotal
@@ -947,10 +1069,10 @@ export default function OutageDashboard({
         if (!matchCidade) return false;
       }
       if (!isAllOrEmpty(filters.catProd2)) {
-        const itemCat = norm(item.catProd2);
+        const itemCat = norm(stripResidencialPrefix(item.catProd2));
         const matchCat = filters.catProd2.some(c => {
-          const nc = norm(c);
-          return nc === itemCat || itemCat.includes(nc) || nc.includes(itemCat);
+          const nc = norm(stripResidencialPrefix(c));
+          return nc === itemCat || (!nc.includes('>') && itemCat.startsWith(`${nc} >`));
         });
         if (!matchCat) return false;
       }
@@ -1352,7 +1474,8 @@ export default function OutageDashboard({
   const parseFlexibleDate = (
     rawDate: any, 
     rawMes?: any, 
-    fallbackMonthName?: string
+    fallbackMonthName?: string,
+    preferMMDD = false
   ): { 
     dateStr: string; 
     dateTimeStr: string; 
@@ -1448,6 +1571,10 @@ export default function OutageDashboard({
               } else if (p2 > 12 && p1 <= 12) {
                 month = p1;
                 day = p2;
+              } else if (preferMMDD) {
+                // Detected US MM/DD/YYYY column format
+                month = p1;
+                day = p2;
               } else {
                 // In Brazil, DD/MM/YYYY is standard: p1 is day, p2 is month
                 day = p1;
@@ -1465,9 +1592,23 @@ export default function OutageDashboard({
               month = mPart !== -1 ? mPart + 1 : (parseInt(parts[1], 10) || month);
               day = parseInt(parts[2], 10) || 1;
             } else {
-              day = parseInt(parts[0], 10) || 1;
+              const p1 = parseInt(parts[0], 10);
               const mPart = detectMonthIndex(parts[1]);
-              month = mPart !== -1 ? mPart + 1 : (parseInt(parts[1], 10) || month);
+              if (mPart !== -1) {
+                day = p1 || 1;
+                month = mPart + 1;
+              } else {
+                const p2 = parseInt(parts[1], 10);
+                if (!isNaN(p1) && !isNaN(p2)) {
+                  if (p1 > 12 && p2 <= 12) { day = p1; month = p2; }
+                  else if (p2 > 12 && p1 <= 12) { month = p1; day = p2; }
+                  else if (preferMMDD) { month = p1; day = p2; }
+                  else { day = p1; month = p2; }
+                } else {
+                  day = p1 || 1;
+                  month = p2 || month;
+                }
+              }
               let yPart = parseInt(parts[2], 10);
               if (yPart < 100) yPart += 2000;
               if (!isNaN(yPart) && yPart >= 2000 && yPart <= 2099) year = yPart;
@@ -1893,6 +2034,7 @@ export default function OutageDashboard({
         }
         const statusColIdx = findColIndex(headerRow, ['status', 'situacao', 'situação', 'estado', 'status_os', 'status_evento', 'fase']);
         const catProd2ColIdx = findColIndex(headerRow, ['cat. prod. 2', 'cat. prod 2', 'cat prod 2', 'cat_prod_2', 'catprod2', 'cat.prod.2', 'cat_prod', 'cat. prod', 'cat prod', 'categoria_2', 'cat_2', 'categoria_produto_2', 'categoria_produto', 'categoria', 'tecnologia', 'rede']);
+        const catProd3ColIdx = findColIndex(headerRow, ['cat. prod. 3', 'cat. prod 3', 'cat prod 3', 'cat_prod_3', 'catprod3', 'cat.prod.3', 'categoria_3', 'cat_3', 'categoria_produto_3']);
         const topologiaColIdx = findColIndex(headerRow, [
           'topologia', 'topologia_node', 'topologia / node', 'topologia rede', 'topologia elemento', 'topologia afetada',
           'elemento topologia', 'elemento de rede', 'elemento afetado', 'elemento', 'estr_elemento', 'recurso',
@@ -1906,6 +2048,73 @@ export default function OutageDashboard({
         const clientesColIdx = findColIndex(headerRow, ['clientes', 'clientes_afetados', 'afetados', 'qtd_clientes', 'num_clientes', 'clientes_impactados']);
         const duracaoColIdx = findColIndex(headerRow, ['duracao', 'duracao_minutos', 'tempo', 'mttr', 'tempo_minutos', 'duracao_horas']);
         const descColIdx = findColIndex(headerRow, ['descricao', 'descrição', 'detalhes', 'observacao', 'observação', 'historico', 'histórico', 'acao_tomada']);
+
+        // Detect whether slash/dash string dates in this sheet follow MM/DD/YYYY (US) vs DD/MM/YYYY (BR)
+        let ddmmProof = 0;
+        let mmddProof = 0;
+        const sampleDateCols = [dataInicioColIdx, fechamentoColIdx, previsaoColIdx].filter(c => c !== -1);
+        for (let rIdx = 0; rIdx < dataRows.length; rIdx++) {
+          const rRow = dataRows[rIdx];
+          if (!rRow) continue;
+          for (const cIdx of sampleDateCols) {
+            const rawVal = rRow[cIdx];
+            if (typeof rawVal === 'string') {
+              const m = rawVal.trim().match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+              if (m) {
+                const p1 = parseInt(m[1], 10);
+                const p2 = parseInt(m[2], 10);
+                if (p1 > 12 && p2 <= 12) ddmmProof++;
+                else if (p2 > 12 && p1 <= 12) mmddProof++;
+              }
+            }
+          }
+        }
+        const preferMMDD = mmddProof > 0 && mmddProof > ddmmProof;
+
+        type ParsedSheetEntry = {
+          event: OutageEvent;
+          year: number;
+          month: number;
+          day: number;
+          hours: number;
+          minutes: number;
+          seconds: number;
+          hasExplicitSemana: boolean;
+          refMonthDayPairs: Array<{ y: number; m: number; d: number }>;
+        };
+        const sheetEntries: ParsedSheetEntry[] = [];
+
+        const pad2 = (n: number) => String(Math.max(0, n)).padStart(2, '0');
+        const calcSemana = (d: number) => {
+          if (d > 28) return 'S5';
+          if (d > 21) return 'S4';
+          if (d > 14) return 'S3';
+          if (d > 7) return 'S2';
+          return 'S1';
+        };
+        const swapEntryDate = (entry: ParsedSheetEntry) => {
+          const oldDateStr = entry.event.dataInicio;
+          const newMonth = entry.day;
+          const newDay = entry.month;
+          if (newMonth < 1 || newMonth > 12 || newDay < 1 || newDay > 31) return;
+          entry.month = newMonth;
+          entry.day = newDay;
+          const newDateStr = `${entry.year}-${pad2(newMonth)}-${pad2(newDay)}`;
+          const hh = entry.hours >= 0 ? pad2(entry.hours) : '00';
+          const mm = entry.minutes >= 0 ? pad2(entry.minutes) : '00';
+          const ss = entry.seconds >= 0 ? pad2(entry.seconds) : '00';
+          entry.event.dataInicio = newDateStr;
+          entry.event.dataInicioFormatada = `${pad2(newDay)}/${pad2(newMonth)}/${entry.year}  ${hh}:${mm}:${ss}`;
+          entry.event.mes = MONTH_ORDER[newMonth - 1] || entry.event.mes;
+          if (!entry.hasExplicitSemana) {
+            entry.event.semana = calcSemana(newDay);
+          }
+          if (entry.event.dataFim === oldDateStr) {
+            entry.event.dataFim = newDateStr;
+          }
+          entry.event.fullDate = new Date(entry.year, newMonth - 1, newDay);
+          entry.event.semestre = sheetSemesterLabel || (newMonth <= 6 ? '1º Semestre' : '2º Semestre');
+        };
 
         dataRows.forEach((row) => {
           if (!row || row.length === 0) return;
@@ -1924,9 +2133,11 @@ export default function OutageDashboard({
           else if (cidadeRaw.includes('MANAUS')) cidadeRaw = 'MANAUS';
           else if (cidadeRaw.includes('PARAUAPEBAS')) cidadeRaw = 'PARAUAPEBAS';
 
-          // Cat. Prod. 2
+          // Cat. Prod. 2 (preserve detailed 'CAT. PROD. 2 > CAT. PROD. 3' from analytical sheet)
           const catProd2RawVal = String(getVal(catProd2ColIdx) || '').trim();
-          const catProd2 = normalizeCatProd2(catProd2RawVal);
+          const hasCatProd3Col = catProd3ColIdx !== -1;
+          const catProd3RawVal = hasCatProd3Col ? String(getVal(catProd3ColIdx) || '').trim() : undefined;
+          const catProd2 = formatCatProd2Label(catProd2RawVal, catProd3RawVal);
 
           // Cat. Op. 2 (Tipo de Evento)
           let catOp2RawVal = String(getVal(catOp2ColIdx) || 'EMERGENCIAL').trim().toUpperCase();
@@ -1982,15 +2193,15 @@ export default function OutageDashboard({
             status = statusRaw.toUpperCase();
           }
 
-          // Date parsing: Strictly parse raw Excel date codes and strings with DD/MM/YYYY standards
+          // Date parsing: Strictly parse raw Excel date codes and strings with DD/MM/YYYY standards (or detected MM/DD/YYYY)
           const dataInicioRaw = getVal(dataInicioColIdx);
           const fechamentoRaw = fechamentoColIdx !== -1 ? getVal(fechamentoColIdx) : null;
           const previsaoRaw = previsaoColIdx !== -1 ? getVal(previsaoColIdx) : null;
           const mesRaw = getVal(mesColIdx) || defaultMonth;
 
-          const parsedInicio = parseFlexibleDate(dataInicioRaw, mesRaw, defaultMonth);
-          const parsedFechamento = (fechamentoRaw !== null && fechamentoRaw !== '') ? parseFlexibleDate(fechamentoRaw, mesRaw, defaultMonth) : null;
-          const parsedPrevisao = (previsaoRaw !== null && previsaoRaw !== '') ? parseFlexibleDate(previsaoRaw, mesRaw, defaultMonth) : null;
+          const parsedInicio = parseFlexibleDate(dataInicioRaw, mesRaw, defaultMonth, preferMMDD);
+          const parsedFechamento = (fechamentoRaw !== null && fechamentoRaw !== '') ? parseFlexibleDate(fechamentoRaw, mesRaw, defaultMonth, preferMMDD) : null;
+          const parsedPrevisao = (previsaoRaw !== null && previsaoRaw !== '') ? parseFlexibleDate(previsaoRaw, mesRaw, defaultMonth, preferMMDD) : null;
 
           const semanaExplicit = String(getVal(semanaColIdx) || '').trim().toUpperCase();
           const semana = semanaExplicit || parsedInicio.semana;
@@ -2013,13 +2224,14 @@ export default function OutageDashboard({
           }
           if (isNaN(finalDuracao) || finalDuracao <= 0) finalDuracao = 90;
 
-          parsedEvents.push({
+          const eventObj: OutageEvent = {
             id: `OUT-IMP-${globalCounter}`,
             numeroEvento: numEvento,
             mes: parsedInicio.mes,
             semana: semana,
             cidade: cidadeRaw,
             catProd2: catProd2,
+            catProd3: catProd3RawVal,
             tipo: tipo,
             tipoOutage: tipo,
             topologia: topologia,
@@ -2036,14 +2248,153 @@ export default function OutageDashboard({
             clientesAfetados: isNaN(clientesRaw) || clientesRaw <= 0 ? Math.floor(100 + (globalCounter % 800)) : clientesRaw,
             duracaoMinutos: finalDuracao,
             descricao: descricaoRaw || (topologia ? `[${catProd2}] [Cat. Op. 2: ${tipo}] Evento na topologia ${topologia} em ${cidadeRaw}.` : `[${catProd2}] [Cat. Op. 2: ${tipo}] Evento em ${cidadeRaw}.`),
-            fullDate: new Date(parsedInicio.dateStr),
+            fullDate: new Date(parsedInicio.year, parsedInicio.month - 1, parsedInicio.day),
             abaOrigem: sheetName,
             semestre: sheetSemesterLabel || (parsedInicio.month <= 6 ? '1º Semestre' : '2º Semestre')
+          };
+
+          const refMonthDayPairs: Array<{ y: number; m: number; d: number }> = [];
+          if (parsedFechamento) refMonthDayPairs.push({ y: parsedFechamento.year, m: parsedFechamento.month, d: parsedFechamento.day });
+          if (parsedPrevisao) refMonthDayPairs.push({ y: parsedPrevisao.year, m: parsedPrevisao.month, d: parsedPrevisao.day });
+
+          sheetEntries.push({
+            event: eventObj,
+            year: parsedInicio.year,
+            month: parsedInicio.month,
+            day: parsedInicio.day,
+            hours: parsedInicio.hours,
+            minutes: parsedInicio.minutes,
+            seconds: parsedInicio.seconds,
+            hasExplicitSemana: !!semanaExplicit,
+            refMonthDayPairs
           });
 
           globalCounter++;
           countForThisSheet++;
         });
+
+        // Auto-repair US-locale-swapped Excel serial dates (e.g. 01/12/2026..11/12/2026 stored as Jan 12..Nov 12 while 12/12..23/12 are Dec 12..Dec 23)
+        if (sheetEntries.length > 0) {
+          const swappedIndices = new Set<number>();
+
+          // 1. Semester-bounds repair: in JUL_DEZ sheets, months 1..6 with days 7..12 are impossible and must be swapped (e.g. 2026-01-12 -> 2026-12-01)
+          if (isJulDezSheet) {
+            sheetEntries.forEach((entry, idx) => {
+              if (entry.month >= 1 && entry.month <= 6 && entry.day >= 7 && entry.day <= 12) {
+                swapEntryDate(entry);
+                swappedIndices.add(idx);
+              }
+            });
+          } else if (isJanJunSheet) {
+            sheetEntries.forEach((entry, idx) => {
+              if (entry.month >= 7 && entry.month <= 12 && entry.day >= 1 && entry.day <= 6) {
+                swapEntryDate(entry);
+                swappedIndices.add(idx);
+              }
+            });
+          }
+
+          // 2. Detect missing 1..11 days in any month M where day >= 12 exists (classic MM/DD <-> DD/MM swap)
+          const yearsInSheet = Array.from(new Set(sheetEntries.map(e => e.year)));
+          const dayDiff = (y1: number, m1: number, d1: number, y2: number, m2: number, d2: number) =>
+            Math.abs(Date.UTC(y1, m1 - 1, d1) - Date.UTC(y2, m2 - 1, d2)) / 86400000;
+
+          for (const Y of yearsInSheet) {
+            for (let M = 12; M >= 1; M--) {
+              if (isJulDezSheet && M < 7) continue;
+              if (isJanJunSheet && M > 6) continue;
+
+              const daysInM = new Set<number>();
+              let hasDayGe12 = false;
+              let inMCount = 0;
+              let lastPrevMonthIdx = -1;
+              let firstMGe12Idx = -1;
+              const monthSeenMaxIdx: Record<number, number> = {};
+
+              sheetEntries.forEach((entry, idx) => {
+                if (entry.year !== Y) return;
+                if (entry.month === M) {
+                  daysInM.add(entry.day);
+                  inMCount++;
+                  if (entry.day >= 12) {
+                    hasDayGe12 = true;
+                    if (firstMGe12Idx === -1) firstMGe12Idx = idx;
+                  }
+                } else if (M > 1 && entry.month === M - 1 && entry.day >= 20) {
+                  lastPrevMonthIdx = idx;
+                }
+                if (entry.day >= 13) {
+                  monthSeenMaxIdx[entry.month] = idx;
+                }
+              });
+
+              if (!hasDayGe12) continue;
+
+              const missingDays = new Set<number>();
+              for (let d = 1; d <= 11; d++) {
+                if (d !== M && !daysInM.has(d)) missingDays.add(d);
+              }
+              if (missingDays.size === 0) continue;
+
+              const candidateIdxs: number[] = [];
+              sheetEntries.forEach((entry, idx) => {
+                if (swappedIndices.has(idx)) return;
+                if (entry.year === Y && entry.day === M && missingDays.has(entry.month)) {
+                  candidateIdxs.push(idx);
+                }
+              });
+              if (candidateIdxs.length === 0) continue;
+
+              // Evidence A: Single-month export where all events are either in (Y, M) or swapped into (Y, 1..11, M)
+              const isSingleMonthExport = (inMCount + candidateIdxs.length) === sheetEntries.length;
+
+              // Find the index where the month M block begins (from already-swapped rows or previous month end)
+              let blockStartIdx = lastPrevMonthIdx !== -1 ? lastPrevMonthIdx + 1 : -1;
+              swappedIndices.forEach(sIdx => {
+                const sEntry = sheetEntries[sIdx];
+                if (sEntry.year === Y && sEntry.month === M) {
+                  if (blockStartIdx === -1 || sIdx < blockStartIdx) blockStartIdx = sIdx;
+                }
+              });
+
+              candidateIdxs.forEach(idx => {
+                const entry = sheetEntries[idx];
+                if (isSingleMonthExport) {
+                  swapEntryDate(entry);
+                  swappedIndices.add(idx);
+                  return;
+                }
+
+                // Evidence B: Same-row unambiguous Previsão/Fechamento (day > 12) matches the swapped date much better than the raw date
+                const matchesRefAfterSwap = entry.refMonthDayPairs.some(ref => {
+                  if (ref.d <= 12) return false;
+                  const diffOrig = dayDiff(entry.year, entry.month, entry.day, ref.y, ref.m, ref.d);
+                  const diffSwap = dayDiff(entry.year, entry.day, entry.month, ref.y, ref.m, ref.d);
+                  return diffSwap <= 20 && diffOrig > 35;
+                });
+                if (matchesRefAfterSwap) {
+                  swapEntryDate(entry);
+                  swappedIndices.add(idx);
+                  return;
+                }
+
+                // Evidence C: Chronologically sits inside the month M block (after previous month ended, or past its own unswapped month's block)
+                const ownMonthMaxIdx = monthSeenMaxIdx[entry.month] ?? -1;
+                const isInsideMBlock =
+                  (blockStartIdx !== -1 && idx >= blockStartIdx) ||
+                  (ownMonthMaxIdx !== -1 && idx > ownMonthMaxIdx && firstMGe12Idx !== -1 && idx <= firstMGe12Idx);
+                if (isInsideMBlock) {
+                  swapEntryDate(entry);
+                  swappedIndices.add(idx);
+                }
+              });
+            }
+          }
+
+          sheetEntries.forEach(entry => {
+            parsedEvents.push(entry.event);
+          });
+        }
 
         sheetEventCounts.push({
           sheetName,
@@ -2198,15 +2549,32 @@ export default function OutageDashboard({
 
   // GitHub Load
   const handleGithubLoad = async (customUrl?: string) => {
-    const targetUrl = customUrl || githubUrl || getGithubOutageUrl();
+    const targetUrl = customUrl || githubUrl || targetGithubUrl;
     if (!targetUrl) return;
 
     setIsImporting(true);
     setImportProgress(20);
     setImportError(null);
 
-    const tryLocalFallback = async (): Promise<boolean> => {
-      // 1. Try local JSON dataset
+    const tryLocalExcel = async (): Promise<boolean> => {
+      try {
+        const resXlsx = await fetch('/OUTAGE_SGO.xlsx', { cache: 'no-cache' });
+        if (resXlsx.ok) {
+          const buf = await resXlsx.arrayBuffer();
+          if (buf && buf.byteLength > 1000) {
+            const ok = processExcelFile(buf);
+            if (ok) {
+              setShowGithubInput(false);
+              setGithubUrl('');
+              return true;
+            }
+          }
+        }
+      } catch {}
+      return false;
+    };
+
+    const tryLocalJson = async (): Promise<boolean> => {
       try {
         const res = await fetch('/data/outage_sgo.json');
         if (res.ok) {
@@ -2223,23 +2591,17 @@ export default function OutageDashboard({
           }
         }
       } catch {}
+      return false;
+    };
 
-      // 2. Try local OUTAGE_SGO.xlsx served statically
-      try {
-        const resXlsx = await fetch('/OUTAGE_SGO.xlsx');
-        if (resXlsx.ok) {
-          const buf = await resXlsx.arrayBuffer();
-          if (buf && buf.byteLength > 1000) {
-            const ok = processExcelFile(buf);
-            if (ok) {
-              setShowGithubInput(false);
-              setGithubUrl('');
-              return true;
-            }
-          }
-        }
-      } catch {}
-
+    const tryLocalFallback = async (): Promise<boolean> => {
+      if (isSgo) {
+        if (await tryLocalExcel()) return true;
+        if (await tryLocalJson()) return true;
+        return false;
+      }
+      if (await tryLocalJson()) return true;
+      if (await tryLocalExcel()) return true;
       return false;
     };
 
@@ -2276,18 +2638,18 @@ export default function OutageDashboard({
         processExcelFile(detail.buffer);
       }
     };
-    window.addEventListener('app_outage_sync_file', handleSyncEvent);
-    return () => window.removeEventListener('app_outage_sync_file', handleSyncEvent);
-  }, []);
+    window.addEventListener(syncEventName, handleSyncEvent);
+    return () => window.removeEventListener(syncEventName, handleSyncEvent);
+  }, [syncEventName]);
 
-  // Export City Matrix Table to Excel
+  // Export Eventos Consolidados Matrix Table (Categories x Cities) to Excel
   const handleExportCityMatrixExcel = () => {
     const exportRows = cityMatrixData.rows.map(row => {
       const rowObj: Record<string, any> = {
-        'Rótulos de Linha (Cidade)': row.cidade
+        'CAT. PROD. 2': row.categoria
       };
-      cityMatrixData.columns.forEach(col => {
-        rowObj[col] = row.counts[col] || 0;
+      cityMatrixData.columns.forEach(cidade => {
+        rowObj[cidade] = row.counts[cidade] || 0;
       });
       rowObj['Total Geral'] = row.total;
       return rowObj;
@@ -2295,10 +2657,10 @@ export default function OutageDashboard({
 
     // Add Total Geral Row
     const totalRowObj: Record<string, any> = {
-      'Rótulos de Linha (Cidade)': 'Total Geral'
+      'CAT. PROD. 2': 'Total Geral'
     };
-    cityMatrixData.columns.forEach(col => {
-      totalRowObj[col] = cityMatrixData.colTotals[col] || 0;
+    cityMatrixData.columns.forEach(cidade => {
+      totalRowObj[cidade] = cityMatrixData.colTotals[cidade] || 0;
     });
     totalRowObj['Total Geral'] = cityMatrixData.grandTotal;
     exportRows.push(totalRowObj);
@@ -2306,27 +2668,27 @@ export default function OutageDashboard({
     const worksheet = XLSX.utils.json_to_sheet(exportRows);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, 'Contagem_CatProd2_Cidades');
-    XLSX.writeFile(workbook, `Quadro_Cidades_CatProd2_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.writeFile(workbook, `${isSgo ? 'Quadro_Cidades_CatProd2_SGO' : 'Quadro_Cidades_CatProd2'}_${new Date().toISOString().split('T')[0]}.xlsx`);
   };
 
-  // Export Type Matrix Table to Excel
+  // Export Tipos de Eventos Matrix Table (Categories x Event Types) to Excel
   const handleExportTypeMatrixExcel = () => {
     const exportRows = typeMatrixData.rows.map(row => {
       const rowObj: Record<string, any> = {
-        'Rótulos de Linha (Tipo)': row.tipo
+        'CAT. PROD. 2': row.categoria
       };
-      typeMatrixData.columns.forEach(col => {
-        rowObj[col] = row.counts[col] || 0;
+      typeMatrixData.columns.forEach(tipo => {
+        rowObj[tipo] = row.counts[tipo] || 0;
       });
       rowObj['Total Geral'] = row.total;
       return rowObj;
     });
 
     const totalRowObj: Record<string, any> = {
-      'Rótulos de Linha (Tipo)': 'Total Geral'
+      'CAT. PROD. 2': 'Total Geral'
     };
-    typeMatrixData.columns.forEach(col => {
-      totalRowObj[col] = typeMatrixData.colTotals[col] || 0;
+    typeMatrixData.columns.forEach(tipo => {
+      totalRowObj[tipo] = typeMatrixData.colTotals[tipo] || 0;
     });
     totalRowObj['Total Geral'] = typeMatrixData.grandTotal;
     exportRows.push(totalRowObj);
@@ -2334,7 +2696,7 @@ export default function OutageDashboard({
     const worksheet = XLSX.utils.json_to_sheet(exportRows);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, 'Contagem_CatProd2_Tipos');
-    XLSX.writeFile(workbook, `Quadro_Tipos_CatProd2_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.writeFile(workbook, `${isSgo ? 'Quadro_Tipos_CatProd2_SGO' : 'Quadro_Tipos_CatProd2'}_${new Date().toISOString().split('T')[0]}.xlsx`);
   };
 
   // Export filtered data to Excel
@@ -2358,8 +2720,8 @@ export default function OutageDashboard({
 
     const worksheet = XLSX.utils.json_to_sheet(exportRows);
     const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'OUTAGE_DETALHADO');
-    XLSX.writeFile(workbook, `Relatorio_OUTAGE_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.utils.book_append_sheet(workbook, worksheet, isSgo ? 'OUTAGE_SGO_DETALHADO' : 'OUTAGE_DETALHADO');
+    XLSX.writeFile(workbook, `${isSgo ? 'Relatorio_OUTAGE_SGO' : 'Relatorio_OUTAGE'}_${new Date().toISOString().split('T')[0]}.xlsx`);
   };
 
   // Status Chip Badge Style
@@ -2453,11 +2815,13 @@ export default function OutageDashboard({
                   MÓDULO
                 </span>
                 <h1 className="text-2xl font-black text-[#333333] tracking-tight uppercase italic">
-                  Painel de Outages & Eventos de Rede
+                  {isSgo ? 'Painel OUTAGE SGO' : 'Painel de Outages & Eventos de Rede'}
                 </h1>
               </div>
               <p className="text-xs font-bold text-slate-400 mt-0.5">
-                Quadros de Contagem de Cat. Prod. 2 (por Cidade e por Tipo) e Top 20 Nodes (Topologia)
+                {isSgo
+                  ? 'Arquivo OUTAGE_SGO.xlsx — Quadros de Contagem de Cat. Prod. 2 (por Cidade e por Tipo) e Top 20 Nodes (Topologia)'
+                  : 'Quadros de Contagem de Cat. Prod. 2 (por Cidade e por Tipo) e Top 20 Nodes (Topologia)'}
               </p>
             </div>
           </div>
@@ -2465,9 +2829,9 @@ export default function OutageDashboard({
           {/* Action Buttons */}
           <div className="flex flex-wrap items-center gap-3">
             <button
-              onClick={() => handleGithubLoad(getGithubOutageUrl())}
+              onClick={() => handleGithubLoad(targetGithubUrl)}
               className="flex items-center gap-2 bg-[#EE1D23] hover:bg-red-600 text-white font-black py-2.5 px-4 rounded-xl transition-all shadow-md shadow-red-500/15 active:scale-95 uppercase italic text-xs cursor-pointer"
-              title="Sincronizar planilha OUTAGE com o repositório GitHub"
+              title={isSgo ? 'Sincronizar planilha OUTAGE_SGO.xlsx com o repositório GitHub' : 'Sincronizar planilha OUTAGE com o repositório GitHub'}
             >
               <Activity className="w-3.5 h-3.5" />
               <span>Sincronizar GitHub</span>
@@ -2604,7 +2968,7 @@ export default function OutageDashboard({
               <Radio className="w-7 h-7 text-[#EE1D23]" />
             </div>
             <h2 className="text-xl sm:text-2xl font-black text-[#333333] uppercase italic tracking-tight mb-2">
-              Painel de Outages & Eventos de Rede
+              {isSgo ? 'Painel OUTAGE SGO' : 'Painel de Outages & Eventos de Rede'}
             </h2>
             <p className="text-slate-500 font-bold text-xs max-w-md mb-6 leading-relaxed uppercase tracking-wide opacity-65">
               Nenhum dado carregado. Sincronize com o GitHub ou importe a planilha Excel (OUTAGE_SGO.xlsx) para visualizar os indicadores.
@@ -2612,7 +2976,7 @@ export default function OutageDashboard({
 
             <div className="flex flex-wrap items-center justify-center gap-3">
               <button
-                onClick={() => handleGithubLoad(getGithubOutageUrl())}
+                onClick={() => handleGithubLoad(targetGithubUrl)}
                 className="flex items-center gap-2 bg-[#EE1D23] hover:bg-red-600 text-white font-black py-2.5 px-5 rounded-xl transition-all shadow-md shadow-red-500/15 active:scale-95 uppercase italic text-xs cursor-pointer"
               >
                 <Activity className="w-3.5 h-3.5" />
@@ -2662,7 +3026,7 @@ export default function OutageDashboard({
               <div className="flex items-center justify-between mb-6">
                 <div className="flex items-center gap-2 text-[#333333] font-black uppercase italic tracking-tight">
                   <Filter className="w-4 h-4 text-[#EE1D23]" />
-                  <h2>Filtros de Pesquisa - OUTAGE</h2>
+                  <h2>{isSgo ? 'Filtros de Pesquisa - OUTAGE SGO' : 'Filtros de Pesquisa - OUTAGE'}</h2>
                 </div>
                 {(filters.semestre !== 'Todos' ||
                   filters.mes.length > 0 && !filters.mes.includes('Todos') || 
@@ -3097,21 +3461,21 @@ export default function OutageDashboard({
                   </h3>
                 </div>
                 <p className="text-xs font-bold text-slate-500 mt-0.5">
-                  Cruzamento dos Rótulos de Coluna (Categorias de Infraestrutura) por Cidade (Rótulos de Linha)
+                  Cruzamento das Categorias de Infraestrutura (Linhas) por Cidade (Colunas)
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-3">
-              {/* Busca de Cidade */}
+              {/* Busca de Categoria */}
               <div className="relative">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                 <input 
                   type="text"
-                  placeholder="Filtrar cidade no quadro..."
+                  placeholder="Filtrar categoria no quadro..."
                   value={cityMatrixSearch}
                   onChange={(e) => setCityMatrixSearch(e.target.value)}
-                  className="bg-white border border-red-200 rounded-xl pl-9 pr-4 py-2 text-xs font-bold text-slate-700 outline-none focus:border-[#EE1D23] transition-all w-52 shadow-2xs"
+                  className="bg-white border border-red-200 rounded-xl pl-9 pr-4 py-2 text-xs font-bold text-slate-700 outline-none focus:border-[#EE1D23] transition-all w-56 shadow-2xs"
                 />
               </div>
 
@@ -3126,18 +3490,18 @@ export default function OutageDashboard({
             </div>
           </div>
 
-          {/* Tabela do Quadro de Eventos Consolidados formatada nas cores da Claro */}
+          {/* Tabela do Quadro de Eventos Consolidados (Categorias x Cidades) */}
           <div className="overflow-x-auto">
             <table className="w-full text-center border-collapse border border-red-200 text-xs">
               <thead>
-                {/* Linha dos Nomes das Colunas */}
+                {/* Linha dos Nomes das Colunas (Cidades) */}
                 <tr className="bg-[#EE1D23] border-b-2 border-red-400 text-white">
-                  <th className="py-3 px-4 text-left border-r border-red-400/50 font-extrabold uppercase tracking-wider text-[11px] bg-[#C81016]">
-                    CIDADE
+                  <th className="py-3 px-4 text-left border-r border-red-400/50 font-extrabold uppercase tracking-wider text-[11px] bg-[#C81016] sticky left-0 z-10 whitespace-nowrap min-w-[240px]">
+                    CAT. PROD. 2
                   </th>
-                  {cityMatrixData.columns.map(col => (
-                    <th key={col} className="py-3 px-3 border-r border-red-400/50 font-extrabold uppercase tracking-wider text-[11px] whitespace-nowrap">
-                      {col}
+                  {cityMatrixData.columns.map(cidade => (
+                    <th key={cidade} className="py-3 px-3 border-r border-red-400/50 font-extrabold uppercase tracking-wider text-[11px] whitespace-nowrap">
+                      {cidade}
                     </th>
                   ))}
                   <th className="py-3 px-4 font-black uppercase tracking-wider text-[11px] bg-[#991B1B] text-white whitespace-nowrap">
@@ -3149,22 +3513,25 @@ export default function OutageDashboard({
                 {cityMatrixData.rows.length > 0 ? (
                   cityMatrixData.rows.map((row, idx) => (
                     <tr 
-                      key={row.cidade}
+                      key={row.categoria}
                       className={cn(
                         "transition-colors hover:bg-red-50/60",
                         idx % 2 === 0 ? "bg-white" : "bg-red-50/20"
                       )}
                     >
-                      <td className="py-3 px-4 text-left font-black text-slate-800 border-r border-red-100">
-                        {row.cidade}
+                      <td className={cn(
+                        "py-3 px-4 text-left font-black text-slate-800 border-r border-red-100 sticky left-0 z-10 whitespace-nowrap",
+                        idx % 2 === 0 ? "bg-white" : "bg-[#FFF7F7]"
+                      )}>
+                        {row.categoria}
                       </td>
-                      {cityMatrixData.columns.map(col => {
-                        const val = row.counts[col] || 0;
+                      {cityMatrixData.columns.map(cidade => {
+                        const val = row.counts[cidade] || 0;
                         return (
                           <td 
-                            key={col} 
+                            key={cidade} 
                             className={cn(
-                              "py-3 px-3 border-r border-red-100 font-mono font-bold transition-all text-sm",
+                              "py-3 px-3 border-r border-red-100 font-mono font-bold transition-all text-sm whitespace-nowrap",
                               val > 0 ? "text-slate-900 font-black" : "text-slate-200"
                             )}
                           >
@@ -3172,7 +3539,7 @@ export default function OutageDashboard({
                           </td>
                         );
                       })}
-                      <td className="py-3 px-4 font-mono font-black text-slate-900 bg-red-50/90 text-sm">
+                      <td className="py-3 px-4 font-mono font-black text-slate-900 bg-red-50/90 text-sm whitespace-nowrap">
                         {row.total.toLocaleString()}
                       </td>
                     </tr>
@@ -3180,22 +3547,22 @@ export default function OutageDashboard({
                 ) : (
                   <tr>
                     <td colSpan={cityMatrixData.columns.length + 2} className="py-12 text-center text-slate-400 font-bold">
-                      Nenhuma cidade encontrada com os filtros atuais.
+                      Nenhuma categoria encontrada com os filtros atuais.
                     </td>
                   </tr>
                 )}
 
                 {/* Total Geral Footer Row */}
                 <tr className="bg-[#EE1D23] border-t-2 border-red-400 font-black text-white">
-                  <td className="py-3.5 px-4 text-left border-r border-red-400/50 font-black uppercase text-[12px] bg-[#C81016]">
+                  <td className="py-3.5 px-4 text-left border-r border-red-400/50 font-black uppercase text-[12px] bg-[#C81016] sticky left-0 z-10 whitespace-nowrap">
                     Total Geral
                   </td>
-                  {cityMatrixData.columns.map(col => (
-                    <td key={col} className="py-3.5 px-3 border-r border-red-400/50 font-mono font-black text-base">
-                      {cityMatrixData.colTotals[col] > 0 ? cityMatrixData.colTotals[col].toLocaleString() : ''}
+                  {cityMatrixData.columns.map(cidade => (
+                    <td key={cidade} className="py-3.5 px-3 border-r border-red-400/50 font-mono font-black text-base whitespace-nowrap">
+                      {cityMatrixData.colTotals[cidade] > 0 ? cityMatrixData.colTotals[cidade].toLocaleString() : ''}
                     </td>
                   ))}
-                  <td className="py-3.5 px-4 font-mono font-black text-base bg-[#991B1B] text-white">
+                  <td className="py-3.5 px-4 font-mono font-black text-base bg-[#991B1B] text-white whitespace-nowrap">
                     {cityMatrixData.grandTotal.toLocaleString()}
                   </td>
                 </tr>
@@ -3224,21 +3591,21 @@ export default function OutageDashboard({
                   </h3>
                 </div>
                 <p className="text-xs font-bold text-slate-500 mt-0.5">
-                  Cruzamento das categorias de infraestrutura (Rótulos de Coluna) com a classificação do Tipo de Evento (Linhas)
+                  Cruzamento das Categorias de Infraestrutura (Linhas) com a classificação do Tipo de Evento (Colunas)
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-3">
-              {/* Busca de Tipo */}
+              {/* Busca de Categoria */}
               <div className="relative">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                 <input 
                   type="text"
-                  placeholder="Filtrar tipo no quadro..."
+                  placeholder="Filtrar categoria no quadro..."
                   value={typeMatrixSearch}
                   onChange={(e) => setTypeMatrixSearch(e.target.value)}
-                  className="bg-white border border-red-200 rounded-xl pl-9 pr-4 py-2 text-xs font-bold text-slate-700 outline-none focus:border-[#EE1D23] transition-all w-52 shadow-2xs"
+                  className="bg-white border border-red-200 rounded-xl pl-9 pr-4 py-2 text-xs font-bold text-slate-700 outline-none focus:border-[#EE1D23] transition-all w-56 shadow-2xs"
                 />
               </div>
 
@@ -3253,17 +3620,17 @@ export default function OutageDashboard({
             </div>
           </div>
 
-          {/* Pivot Table Display Styled matching the Claro corporate colors */}
+          {/* Pivot Table Display (Categorias x Tipos de Evento) */}
           <div className="overflow-x-auto">
             <table className="w-full text-center border-collapse border border-red-200 text-xs">
               <thead>
                 <tr className="bg-[#EE1D23] border-b-2 border-red-400 font-black text-white">
-                  <th className="py-3 px-4 text-left border-r border-red-400/50 font-extrabold uppercase tracking-wider text-[11px] min-w-[240px] bg-[#C81016]">
-                    Rótulos de Linha (Tipo)
+                  <th className="py-3 px-4 text-left border-r border-red-400/50 font-extrabold uppercase tracking-wider text-[11px] min-w-[240px] bg-[#C81016] sticky left-0 z-10 whitespace-nowrap">
+                    CAT. PROD. 2
                   </th>
-                  {typeMatrixData.columns.map(col => (
-                    <th key={col} className="py-3 px-3 border-r border-red-400/50 font-extrabold uppercase tracking-wider text-[11px] whitespace-nowrap">
-                      {col}
+                  {typeMatrixData.columns.map(tipo => (
+                    <th key={tipo} className="py-3 px-3 border-r border-red-400/50 font-extrabold uppercase tracking-wider text-[11px] whitespace-nowrap">
+                      {tipo}
                     </th>
                   ))}
                   <th className="py-3 px-4 font-black uppercase tracking-wider text-[11px] bg-[#991B1B] text-white whitespace-nowrap">
@@ -3275,22 +3642,25 @@ export default function OutageDashboard({
                 {typeMatrixData.rows.length > 0 ? (
                   typeMatrixData.rows.map((row, idx) => (
                     <tr 
-                      key={row.tipo}
+                      key={row.categoria}
                       className={cn(
                         "transition-colors hover:bg-red-50/60",
                         idx % 2 === 0 ? "bg-white" : "bg-red-50/20"
                       )}
                     >
-                      <td className="py-3 px-4 text-left font-black text-slate-800 border-r border-red-100 max-w-sm truncate">
-                        {row.tipo}
+                      <td className={cn(
+                        "py-3 px-4 text-left font-black text-slate-800 border-r border-red-100 whitespace-nowrap sticky left-0 z-10",
+                        idx % 2 === 0 ? "bg-white" : "bg-[#FFF7F7]"
+                      )}>
+                        {row.categoria}
                       </td>
-                      {typeMatrixData.columns.map(col => {
-                        const val = row.counts[col] || 0;
+                      {typeMatrixData.columns.map(tipo => {
+                        const val = row.counts[tipo] || 0;
                         return (
                           <td 
-                            key={col} 
+                            key={tipo} 
                             className={cn(
-                              "py-3 px-3 border-r border-red-100 font-mono font-bold transition-all text-sm",
+                              "py-3 px-3 border-r border-red-100 font-mono font-bold transition-all text-sm whitespace-nowrap",
                               val > 0 ? "text-slate-900 font-black" : "text-slate-200",
                               val > 100 ? "bg-red-50 font-black text-[#EE1D23]" : ""
                             )}
@@ -3299,7 +3669,7 @@ export default function OutageDashboard({
                           </td>
                         );
                       })}
-                      <td className="py-3 px-4 font-mono font-black text-slate-900 bg-red-50/90 text-sm">
+                      <td className="py-3 px-4 font-mono font-black text-slate-900 bg-red-50/90 text-sm whitespace-nowrap">
                         {row.total.toLocaleString()}
                       </td>
                     </tr>
@@ -3307,22 +3677,22 @@ export default function OutageDashboard({
                 ) : (
                   <tr>
                     <td colSpan={typeMatrixData.columns.length + 2} className="py-12 text-center text-slate-400 font-bold">
-                      Nenhum registro encontrado para este cruzamento.
+                      Nenhuma categoria encontrada para este cruzamento.
                     </td>
                   </tr>
                 )}
 
                 {/* Total Geral Footer Row */}
                 <tr className="bg-[#EE1D23] border-t-2 border-red-400 font-black text-white">
-                  <td className="py-3.5 px-4 text-left border-r border-red-400/50 font-black uppercase text-[11px] bg-[#C81016]">
+                  <td className="py-3.5 px-4 text-left border-r border-red-400/50 font-black uppercase text-[11px] bg-[#C81016] sticky left-0 z-10 whitespace-nowrap">
                     Total Geral
                   </td>
-                  {typeMatrixData.columns.map(col => (
-                    <td key={col} className="py-3.5 px-3 border-r border-red-400/50 font-mono font-black text-base">
-                      {(typeMatrixData.colTotals[col] || 0).toLocaleString()}
+                  {typeMatrixData.columns.map(tipo => (
+                    <td key={tipo} className="py-3.5 px-3 border-r border-red-400/50 font-mono font-black text-base whitespace-nowrap">
+                      {(typeMatrixData.colTotals[tipo] || 0).toLocaleString()}
                     </td>
                   ))}
-                  <td className="py-3.5 px-4 font-mono font-black text-base bg-[#991B1B] text-white">
+                  <td className="py-3.5 px-4 font-mono font-black text-base bg-[#991B1B] text-white whitespace-nowrap">
                     {typeMatrixData.grandTotal.toLocaleString()}
                   </td>
                 </tr>

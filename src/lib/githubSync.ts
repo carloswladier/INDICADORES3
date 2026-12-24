@@ -487,6 +487,23 @@ export function getGithubOutageUrl(): string {
   );
 }
 
+export function getGithubOutageSgoUrl(): string {
+  return normalizeGithubRawUrl(
+    getEnvValue(
+      'VITE_GITHUB_OUTAGE_SGO',
+      [
+        'VITE_GITHUB_OUTAGE_SGO_URL',
+        'VITE_GITHUB_EXCEL_OUTAGE_SGO',
+        'GITHUB_OUTAGE_SGO',
+        'GITHUB_OUTAGE_SGO_URL',
+        'GITHUB_EXCEL_OUTAGE_SGO',
+        'VITE_GITHUB_OUTAGE'
+      ],
+      DEFAULT_GITHUB_URLS.outage
+    )
+  );
+}
+
 export function getGithubRevisitaUrl(): string {
   return normalizeGithubRawUrl(
     getEnvValue(

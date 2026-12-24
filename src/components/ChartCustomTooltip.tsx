@@ -214,6 +214,7 @@ export const ComparisonMetricTooltip: React.FC<ComparisonMetricTooltipProps> = (
 
   const currentVal = typeof data.current === 'number' ? data.current : 0;
   const previousVal = typeof data.previous === 'number' ? data.previous : 0;
+  const projectedVal = !isRateOrPercent && typeof data.projected === 'number' && data.projected > 0 ? data.projected : undefined;
 
   // Impact on base if available
   const impactCurr = typeof data.impact === 'number' ? data.impact : undefined;
@@ -222,9 +223,11 @@ export const ComparisonMetricTooltip: React.FC<ComparisonMetricTooltipProps> = (
   // Share of total if currentTotal is provided
   const shareOfTotal = currentTotal && currentTotal > 0 ? (currentVal / currentTotal) * 100 : 0;
 
-  // Delta calculation
-  const delta = currentVal - previousVal;
-  const deltaPct = previousVal > 0 ? ((currentVal - previousVal) / previousVal) * 100 : 0;
+  // Delta calculation (uses projected volume vs previous month when projection is available)
+  const useProjForDelta = projectedVal !== undefined;
+  const comparisonCurrentVal = useProjForDelta ? projectedVal : currentVal;
+  const delta = comparisonCurrentVal - previousVal;
+  const deltaPct = previousVal > 0 ? ((comparisonCurrentVal - previousVal) / previousVal) * 100 : 0;
 
   // Good/Bad trend evaluation
   // If reverseTrend is true: lower is good (green), higher is bad (red)
@@ -236,7 +239,7 @@ export const ComparisonMetricTooltip: React.FC<ComparisonMetricTooltipProps> = (
   const extras = extraCurrentMetrics ? extraCurrentMetrics(data) : [];
 
   return (
-    <div className="bg-white/95 backdrop-blur-md p-4 rounded-2xl shadow-2xl border border-slate-100 min-w-[280px] max-w-[360px] text-slate-800 transition-all select-none">
+    <div className="bg-white/95 backdrop-blur-md p-4 rounded-2xl shadow-2xl border border-slate-100 min-w-[300px] max-w-[380px] text-slate-800 transition-all select-none">
       {/* Header */}
       <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
         <div className="flex items-center gap-2 min-w-0">
@@ -274,20 +277,28 @@ export const ComparisonMetricTooltip: React.FC<ComparisonMetricTooltipProps> = (
       <div className="py-3 space-y-2.5">
         {/* Current Month Box */}
         <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-100">
-          <div className="flex items-center justify-between gap-2 mb-1">
+          <div className="flex items-center justify-between gap-3 mb-1">
             <div className="flex items-center gap-1.5">
               <div className="w-2 h-2 rounded-full bg-[#EE1D23]" />
               <span className="text-[10px] font-black uppercase tracking-wider text-slate-600">
                 {currentLabel} (Mês Atual)
               </span>
             </div>
-            <span className="text-sm font-black text-[#EE1D23]">
+            <span className="text-sm font-black text-[#EE1D23] shrink-0">
               {isRateOrPercent ? formatPercent(currentVal) : `${formatInteger(currentVal)} ${unit}`}
             </span>
           </div>
 
-          {/* Sub-metrics: Impact / % of Total */}
+          {/* Sub-metrics: Projection / Impact / % of Total */}
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] pt-1 border-t border-slate-200/50">
+            {projectedVal !== undefined && (
+              <div className="flex items-center gap-1 text-slate-500 font-bold">
+                <span>Projeção:</span>
+                <span className="font-black text-[#991B1B] bg-red-50 px-1.5 py-0.5 rounded border border-red-200/70">
+                  {formatInteger(projectedVal)} {unit}
+                </span>
+              </div>
+            )}
             {showImpactOnBase && impactCurr !== undefined && (
               <div className="flex items-center gap-1 text-slate-500 font-bold">
                 <span>Impacto s/ Base:</span>
@@ -308,14 +319,14 @@ export const ComparisonMetricTooltip: React.FC<ComparisonMetricTooltipProps> = (
         </div>
 
         {/* Previous Month Row */}
-        <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-50/60 border border-slate-100 text-[11px]">
-          <div className="flex items-center gap-1.5">
-            <div className="w-2 h-2 rounded-full bg-slate-300" />
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+        <div className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-lg bg-slate-50/60 border border-slate-100 text-[11px]">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <div className="w-2 h-2 rounded-full bg-slate-300 shrink-0" />
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 truncate">
               {previousLabel} (Anterior)
             </span>
           </div>
-          <div className="text-right flex items-center gap-2">
+          <div className="text-right flex items-center gap-2 shrink-0">
             <span className="font-black text-slate-600">
               {isRateOrPercent ? formatPercent(previousVal) : `${formatInteger(previousVal)} ${unit}`}
             </span>
@@ -329,9 +340,11 @@ export const ComparisonMetricTooltip: React.FC<ComparisonMetricTooltipProps> = (
 
         {/* Comparison / Variation Delta */}
         {previousVal > 0 && (
-          <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-bold">
-            <span className="text-slate-400 text-[10px] uppercase tracking-wider">Variação vs Anterior:</span>
-            <div className={`flex items-center gap-1 text-xs font-black ${
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1 text-[11px] font-bold">
+            <span className="text-slate-400 text-[10px] uppercase tracking-wider">
+              {useProjForDelta ? 'Variação (Proj. vs Ant.):' : 'Variação vs Anterior:'}
+            </span>
+            <div className={`flex items-center gap-1 text-xs font-black shrink-0 ${
               isNeutral ? 'text-slate-500' : isBetter ? 'text-emerald-600' : 'text-red-600'
             }`}>
               {isBetter ? (
@@ -340,11 +353,11 @@ export const ComparisonMetricTooltip: React.FC<ComparisonMetricTooltipProps> = (
                 <TrendingUp className="w-3.5 h-3.5" />
               ) : null}
               <span>
-                {delta > 0 ? `+${isRateOrPercent ? delta.toFixed(2) + ' p.p.' : formatInteger(delta)}` : isRateOrPercent ? delta.toFixed(2) + ' p.p.' : formatInteger(delta)}
+                {delta > 0 ? `+${isRateOrPercent ? delta.toFixed(2).replace('.', ',') + ' p.p.' : formatInteger(delta)}` : isRateOrPercent ? delta.toFixed(2).replace('.', ',') + ' p.p.' : formatInteger(delta)}
               </span>
               {!isRateOrPercent && (
                 <span className="text-[10px] font-bold opacity-80">
-                  ({deltaPct > 0 ? `+${deltaPct.toFixed(1)}%` : `${deltaPct.toFixed(1)}%`})
+                  ({deltaPct > 0 ? `+${deltaPct.toFixed(1).replace('.', ',')}%` : `${deltaPct.toFixed(1).replace('.', ',')}%`})
                 </span>
               )}
             </div>

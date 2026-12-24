@@ -127,6 +127,11 @@ export const GithubSyncManagerModal: React.FC<GithubSyncManagerModalProps> = ({
         window.dispatchEvent(new CustomEvent('app_revisita_gpon_sync_file', { detail: { fileName, buffer } }));
       } else if (fileName.includes('REVISITA')) {
         window.dispatchEvent(new CustomEvent('app_revisita_sync_file', { detail: { fileName, buffer } }));
+      } else if (fileName.toUpperCase().includes('OUTAGE')) {
+        window.dispatchEvent(new CustomEvent('app_outage_sync_file', { detail: { fileName, buffer } }));
+        if (fileName.toUpperCase().includes('SGO')) {
+          window.dispatchEvent(new CustomEvent('app_outage_sgo_sync_file', { detail: { fileName, buffer } }));
+        }
       }
     } catch (err: any) {
       setStatusMessage({
@@ -174,6 +179,11 @@ export const GithubSyncManagerModal: React.FC<GithubSyncManagerModalProps> = ({
         window.dispatchEvent(new CustomEvent('app_revisita_gpon_sync_file', { detail: { fileName: targetName, buffer: fileBuf } }));
       } else if (targetName.includes('REVISITA')) {
         window.dispatchEvent(new CustomEvent('app_revisita_sync_file', { detail: { fileName: targetName, buffer: fileBuf } }));
+      } else if (targetName.toUpperCase().includes('OUTAGE')) {
+        window.dispatchEvent(new CustomEvent('app_outage_sync_file', { detail: { fileName: targetName, buffer: fileBuf } }));
+        if (targetName.toUpperCase().includes('SGO')) {
+          window.dispatchEvent(new CustomEvent('app_outage_sgo_sync_file', { detail: { fileName: targetName, buffer: fileBuf } }));
+        }
       }
     } catch (err: any) {
       setStatusMessage({
